@@ -3,10 +3,10 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fixture, offline } from '../src/model.ts'
-import { toolRunner } from '../src/tools.ts'
-import { startRun, runLoop } from '../src/runtime.ts'
-import { openStore } from '../src/store.ts'
+import { fixture, offline } from '../src/llm/model.ts'
+import { toolRunner } from '../src/core/tools.ts'
+import { startRun, runLoop } from '../src/core/runtime.ts'
+import { openStore } from '../src/infra/local-store.ts'
 
 for (const approved of [true, false]) {
   test(approved ? 'repair: reproduce, approve, edit and verify' : 'refusal: reproduce and leave the file unchanged', async t => {

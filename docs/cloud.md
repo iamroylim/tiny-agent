@@ -50,12 +50,12 @@ sequenceDiagram
 
 | 步骤 | 入口 | 关注点 |
 |---|---|---|
-| 收件 | [control.ts](../src/cloud/control.ts) → [db.ts](../src/cloud/db.ts) | `inbox_key` 去重。同键且任务、模型、会话基线和权限一致时重用 ID，内容变化返回 409。模型、运行配置、项目便签、提示版本和命中资料随任务固定 |
-| 分派 | [db.ts](../src/cloud/db.ts) 的 `claim`、`renew`、`owned` | 用 `FOR UPDATE SKIP LOCKED` 跨进程认领。租约默认 15 秒，每 5 秒续约。时钟取自数据库 |
-| 执行 | [worker.ts](../src/cloud/worker.ts) → [runtime.ts](../src/runtime.ts) | Harness 拼装模型、工具、日志与审批。Runtime 只关心决策、执行、存档与停止。每次先扣一步，默认上限 12 个决策步，可设为 1–24。命名路由每步最多尝试两个合格模型 |
-| 副本 | [envd.ts](../src/cloud/envd.ts) | 每次认领[按需创建](decisions/0004-sandbox-lifecycle.md)独立 envd。PG 绑定 run、epoch、sandbox ID，IPC 请求携带 run、epoch、call。项目模式按调用传入经验证的内存文件映射，练习模式在临时目录中处理单文件。两者都限制在途请求和缓存 |
-| 复核 | [learning.ts](../src/learning.ts) | 编辑成功后启动一个独立的只读循环，模型决策由脚本提供。只允许对给定源码调用 `check_js`。最多三次决策，两次检查和一次结论 |
-| 推送 | [bus.ts](../src/cloud/bus.ts) → [control.ts](../src/cloud/control.ts) | Redis 可选。Worker 每秒扫描数据库，SSE 每 1.5 秒补读。`Last-Event-ID` 指向数据库事件序号。重连时尝试补齐当次生成的文本前缀。逐字增量不持久化 |
+| 收件 | [control.ts](../src/control/server.ts) → [db.ts](../src/infra/db.ts) | `inbox_key` 去重。同键且任务、模型、会话基线和权限一致时重用 ID，内容变化返回 409。模型、运行配置、项目便签、提示版本和命中资料随任务固定 |
+| 分派 | [db.ts](../src/infra/db.ts) 的 `claim`、`renew`、`owned` | 用 `FOR UPDATE SKIP LOCKED` 跨进程认领。租约默认 15 秒，每 5 秒续约。时钟取自数据库 |
+| 执行 | [worker.ts](../src/worker/runner.ts) → [runtime.ts](../src/core/runtime.ts) | Harness 拼装模型、工具、日志与审批。Runtime 只关心决策、执行、存档与停止。每次先扣一步，默认上限 12 个决策步，可设为 1–24。命名路由每步最多尝试两个合格模型 |
+| 副本 | [envd.ts](../src/sandbox/envd.ts) | 每次认领[按需创建](decisions/0004-sandbox-lifecycle.md)独立 envd。PG 绑定 run、epoch、sandbox ID，IPC 请求携带 run、epoch、call。项目模式按调用传入经验证的内存文件映射，练习模式在临时目录中处理单文件。两者都限制在途请求和缓存 |
+| 复核 | [learning.ts](../src/core/learning.ts) | 编辑成功后启动一个独立的只读循环，模型决策由脚本提供。只允许对给定源码调用 `check_js`。最多三次决策，两次检查和一次结论 |
+| 推送 | [bus.ts](../src/infra/bus.ts) → [control.ts](../src/control/server.ts) | Redis 可选。Worker 每秒扫描数据库，SSE 每 1.5 秒补读。`Last-Event-ID` 指向数据库事件序号。重连时尝试补齐当次生成的文本前缀。逐字增量不持久化 |
 
 ### 回答为什么能边生成边显示
 
@@ -103,7 +103,7 @@ erDiagram
     tiny_cells ||--o{ tiny_scores : "eval score"
 ```
 
-读 [schema.sql](../src/cloud/schema.sql) 和 [knowledge.ts](../src/cloud/knowledge.ts)。一个 Run 或一个评测单元格的 UUID 就是 Trace ID。图里两种 Trace 关系是逻辑关联。`tiny_spans` 和 `tiny_scores` 共用两种来源，未对两张表同时设置外键。
+读 [schema.sql](../src/infra/schema.sql) 和 [knowledge.ts](../src/domains/memory/knowledge.ts)。一个 Run 或一个评测单元格的 UUID 就是 Trace ID。图里两种 Trace 关系是逻辑关联。`tiny_spans` 和 `tiny_scores` 共用两种来源，未对两张表同时设置外键。
 
 **四种容易混淆的数据**
 
@@ -111,7 +111,7 @@ erDiagram
 
 - **检查点**回答“还要执行什么”。每次将 Run 与当前源码 gzip 压缩，写到 `state/{run}/{epoch}/{uuid}.json.gz`。只有 `tiny_runs.snapshot` 指向的版本有效。
 - **记忆和检索**提供经过审核的项目背景。[长期记忆](long-memory.md)支持关键词、可选向量和来源追踪。知识条目的 Top-K 与对话长度分开管理，历史问答和工具调用都按[模型预算](context-engineering.md)进入请求。
-- **Trace**回答“之前发生了什么”。[trace.ts](../src/cloud/trace.ts) 从 attempts 还原父 Span，从事件还原等待。审批中打断会把等待切为审批、主动暂停、恢复审批三段，避免重复计时。再加入检索、模型、工具与复核。模型输入展示结构化摘要，工具结果截取前 2048 字符。列表调用耗时为已记录调用之和，瀑布图按实际时间定位。Token 缺失显示横线。保存快照和记录观测是分开的，异常退出可能缺少观测。
+- **Trace**回答“之前发生了什么”。[trace.ts](../src/observability/trace.ts) 从 attempts 还原父 Span，从事件还原等待。审批中打断会把等待切为审批、主动暂停、恢复审批三段，避免重复计时。再加入检索、模型、工具与复核。模型输入展示结构化摘要，工具结果截取前 2048 字符。列表调用耗时为已记录调用之和，瀑布图按实际时间定位。Token 缺失显示横线。保存快照和记录观测是分开的，异常退出可能缺少观测。
 
 ## 3　把基础设施拆开
 
@@ -136,13 +136,13 @@ npm run cloud -- down
 | `npm run experiment -- object-failure` | 对象读取第一次失败、写入失败、用户又取消 | 读操作重试一次。PUT 未成功就不切换指针，取消后无法发布终态 |
 | `npm run experiment -- crash` | CLI 已经改写真实文件，结果尚未提交 | 重新启动后标记 `interrupted`，不盲目重放。云端只对未发布的临时副本允许重放 |
 
-[对象清理](../src/cloud/objects.ts)先登记再上传，随机键配合 S3 条件创建或文件排他创建。Control 每分钟扫描一次，跳过当前指针及运行中的当前 epoch，每轮最多清理 32 个超过一小时的旧对象。对象服务暂不可用时，前 7 个 epoch 可以保留审批等待租约到期，第 8 个及之后遇到同类故障会失败。模型调用、沙箱与上传均在 SQL 事务外。这里没有对外部副作用作恰好一次保证。
+[对象清理](../src/infra/objects.ts)先登记再上传，随机键配合 S3 条件创建或文件排他创建。Control 每分钟扫描一次，跳过当前指针及运行中的当前 epoch，每轮最多清理 32 个超过一小时的旧对象。对象服务暂不可用时，前 7 个 epoch 可以保留审批等待租约到期，第 8 个及之后遇到同类故障会失败。模型调用、沙箱与上传均在 SQL 事务外。这里没有对外部副作用作恰好一次保证。
 
 ## 4　观测和评测
 
 **Tiny Langfuse** 将任务和评测放在一个列表中。点开任务，按 epoch 找到模型提议，再沿工具调用查看结果。`checks` 是练习复核，`assertions` 是评测断言，`human` 是用户最新的人工分与备注。评分范围 0 到 1，同一 Trace 的同名评分更新原值。这里没有跨团队权限、评分历史和 OTLP 接收器。
 
-**Tiny Promptfoo** 从 [suite.yaml](../eval/suite.yaml) 开始。[编译器](../src/promptfoo.ts)检查输入并展开模板，[执行器](../src/cloud/evals.ts)在 Control 中串行生成，每格记录生成和断言两个 Span。浏览器保存批次及原始配置，离线 CLI 只打印结果。每个 Control 同时处理一批，单批上限 24 格。断言支持 `equals`、`contains`、`not-contains`、`is-json`，每格最多 8 条。得分等于满足的比例，全部满足才通过。
+**Tiny Promptfoo** 从 [suite.yaml](../eval/suite.yaml) 开始。[编译器](../src/observability/promptfoo.ts)检查输入并展开模板，[执行器](../src/observability/evals.ts)在 Control 中串行生成，每格记录生成和断言两个 Span。浏览器保存批次及原始配置，离线 CLI 只打印结果。每个 Control 同时处理一批，单批上限 24 格。断言支持 `equals`、`contains`、`not-contains`、`is-json`，每格最多 8 条。得分等于满足的比例，全部满足才通过。
 
 示例的 `offline:echo` 原样返回字符串，`offline:upper` 将字母转成大写。两者都是确定性基线。在启动 Lab 时配置了本机模型，才可以添加 `local`。它只发送渲染后的用户输入，不带编程提示和工具描述，模型请求失败或返回工具会标记失败。模板只做字符串替换，不能运行 JavaScript 或读取外部文件。
 
@@ -150,9 +150,9 @@ npm run cloud -- down
 
 ### 断点、回放与执行权
 
-[三维调试](../web/debugger.js)按 Run 打开。`tiny_debug_frames` 保存阶段、步数、epoch、检查点键和过滤后的局部变量。队列、领取、审批和终态跟事件一起提交。运行中的采集点通过 [recorder](../src/cloud/debug.ts) 校验租约，并以短事务写入。恢复始终使用 `tiny_runs.snapshot` 指向的对象。调试记录不参与恢复，旧对象被回收后，只有采集过的字段仍可查看。
+[三维调试](../web/scripts/debugger.js)按 Run 打开。`tiny_debug_frames` 保存阶段、步数、epoch、检查点键和过滤后的局部变量。队列、领取、审批和终态跟事件一起提交。运行中的采集点通过 [recorder](../src/observability/debug.ts) 校验租约，并以短事务写入。恢复始终使用 `tiny_runs.snapshot` 指向的对象。调试记录不参与恢复，旧对象被回收后，只有采集过的字段仍可查看。
 
-[循环](../src/runtime.ts)在 `reserve`、`recover`、`compare`、`pending`、`result`、`saved`、`stop` 七处允许等待。`tiny_debug_controls` 记录当前 epoch 的断点、单步标记、等待帧和超时。调试控制请求必须匹配当前执行权和等待帧，重复点击旧帧会收到 409。等待期间每 200 毫秒检查一次，不占用数据库连接，正常续租、取消和接管机制仍生效。120 秒后自动继续。接管使用新 epoch，之前设置的断点不跨领取生效。审批、用户打断和调试等待是三个独立状态。
+[循环](../src/core/runtime.ts)在 `reserve`、`recover`、`compare`、`pending`、`result`、`saved`、`stop` 七处允许等待。`tiny_debug_controls` 记录当前 epoch 的断点、单步标记、等待帧和超时。调试控制请求必须匹配当前执行权和等待帧，重复点击旧帧会收到 409。等待期间每 200 毫秒检查一次，不占用数据库连接，正常续租、取消和接管机制仍生效。120 秒后自动继续。接管使用新 epoch，之前设置的断点不跨领取生效。审批、用户打断和调试等待是三个独立状态。
 
 主决策请求采集实际模型协议的请求体。流式响应保留可见字段的前四帧和最后两帧，并注明省略数量。非流式响应只取解析后的字段，不采集请求头、内部思考或上游错误正文。独立的摘要请求、子任务、离线脚本和显式选择技能不作为主决策网络报文展示。大字段有长度上限，常见凭据会过滤。记录仍可能含项目源代码、用户内容和工具结果，只在可信本机使用。
 

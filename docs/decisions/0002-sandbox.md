@@ -19,9 +19,9 @@ Worker 有数据库与对象存储访问权
 ```
 
 - **授权**回答这次动作能不能做。只有固定路径的唯一替换可申请批准，Worker 根据当前调用决定是否允许编辑。模型生成的文本无法给自己授权。
-- **进程和文件生命周期**回答在哪里运行、何时销毁。[envd](../../src/cloud/envd.ts) 由 Worker 派生，传入空环境、空 execArgv 与专用工作目录。每次创建临时副本并清理。这个子进程仍使用宿主的操作系统能力，不能假定它无法读取宿主文件或访问网络。
-- **协议**回答如何调用。[MCP stdio](https://modelcontextprotocol.io/specification/latest/basic/transports) 由客户端启动子进程。这里[固定可执行文件和服务路径](../../src/mcp.ts#L24-L57)，连接、发现、调用后关闭。MCP 协议本身不隔离第三方程序。
-- **代码求值**回答待测 JS 能拿到什么。[QuickJS 绑定](https://github.com/justjake/quickjs-emscripten)让宿主控制暴露的能力。本项目[每次创建新的运行时和上下文](../../src/check-server.ts#L6-L43)，不提供 Node、文件或网络桥接。约束覆盖指定 JS 片段，不把整个 Node 进程或依赖变成不受信代码的通用安全容器。
+- **进程和文件生命周期**回答在哪里运行、何时销毁。[envd](../../src/sandbox/envd.ts) 由 Worker 派生，传入空环境、空 execArgv 与专用工作目录。每次创建临时副本并清理。这个子进程仍使用宿主的操作系统能力，不能假定它无法读取宿主文件或访问网络。
+- **协议**回答如何调用。[MCP stdio](https://modelcontextprotocol.io/specification/latest/basic/transports) 由客户端启动子进程。这里[固定可执行文件和服务路径](../../src/sandbox/mcp.ts#L24-L57)，连接、发现、调用后关闭。MCP 协议本身不隔离第三方程序。
+- **代码求值**回答待测 JS 能拿到什么。[QuickJS 绑定](https://github.com/justjake/quickjs-emscripten)让宿主控制暴露的能力。本项目[每次创建新的运行时和上下文](../../src/sandbox/check-server.ts#L6-L43)，不提供 Node、文件或网络桥接。约束覆盖指定 JS 片段，不把整个 Node 进程或依赖变成不受信代码的通用安全容器。
 
 ### 三种“超时”为什么不能互换
 
@@ -60,7 +60,7 @@ Firecracker 是虚拟机监控器，microVM 是它运行的轻量虚拟机。常
 
 ## 4　验收与面试追问
 
-**现在可跑**　`npm run experiment -- sandbox` 检查新的 JS 客体、循环中断、栈堆上限。`npm run experiment -- subagent` 检查只读复核的动作、路径和预算。配合 [MCP 测试](../../test/mcp.test.ts) 和 [envd 实现](../../src/cloud/envd.ts#L110-L171) 读出每项断言的覆盖范围。
+**现在可跑**　`npm run experiment -- sandbox` 检查新的 JS 客体、循环中断、栈堆上限。`npm run experiment -- subagent` 检查只读复核的动作、路径和预算。配合 [MCP 测试](../../test/sandbox/mcp.test.ts) 和 [envd 实现](../../src/sandbox/envd.ts#L110-L171) 读出每项断言的覆盖范围。
 
 **未来环境必须单独验证**　使用无敏感内容的测试夹具，分别确认执行者拿不到宿主标记文件和服务凭据、不可连接测试内网与外网、不能看到上一次调用写入的标记、超时或取消后无残留环境、旧 epoch 结果不能发布。环境不可用时服务明确拒绝。记录冷启动、执行耗时和回收时间，避免把 VM 启动时间算到模型延迟上。
 

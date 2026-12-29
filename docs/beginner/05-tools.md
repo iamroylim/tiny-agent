@@ -8,15 +8,15 @@
 - `delegate_agents` 为可独立完成的子任务启用单独的上下文和有限的决策步数。子任务只得到父 Agent 明确传给它的任务说明及其工具权限范围。受控工具以只读方式使用各自工作副本。具体可读文件和工具取决于运行路径。
 - 父 Agent 汇总证据并完成最终回答。子任务状态为完成，只表示子循环正常返回。要验证检查是否通过，还需看实际观察值。
 
-从 [工具声明](../../src/orchestration/schema.ts) 看输入结构，再到 [orchestration.ts](../../src/orchestration.ts) 看计划版本、并发和超时处理。用 `#traces` 检查父子跨度。需要可重复的小样例时，可执行 `node --test test/orchestration.test.ts`，测试中的离线检查不依赖已部署的模型。
+从 [工具声明](../../src/core/orchestration/schema.ts) 看输入结构，再到 [orchestration.ts](../../src/core/orchestration/index.ts) 看计划版本、并发和超时处理。用 `#traces` 检查父子跨度。需要可重复的小样例时，可执行 `node --test test/orchestration.test.ts`，测试中的离线检查不依赖已部署的模型。
 
 ## 权限、工作区和沙箱各管一件事
 
 | 防护 | 回答的问题 | 从哪里读 |
 | --- | --- | --- |
-| 工具启用、参数校验与审批 | 此次动作是否在权限内，是否批准了这次精确编辑 | [tools.ts](../../src/tools.ts)、[worker.ts](../../src/cloud/worker.ts) |
-| 路径约束和工作副本 | 此动作能接触哪些项目文件，改动先落在哪里 | [workspace.ts](../../src/workspace.ts)、[envd.ts](../../src/cloud/envd.ts) |
-| QuickJS 检查 | 同步 JS 表达式可在哪里运行并得到结果 | [mcp.ts](../../src/mcp.ts)、[check-server.ts](../../src/check-server.ts) |
+| 工具启用、参数校验与审批 | 此次动作是否在权限内，是否批准了这次精确编辑 | [tools.ts](../../src/core/tools.ts)、[worker.ts](../../src/worker/runner.ts) |
+| 路径约束和工作副本 | 此动作能接触哪些项目文件，改动先落在哪里 | [workspace.ts](../../src/infra/local-workspace.ts)、[envd.ts](../../src/sandbox/envd.ts) |
+| QuickJS 检查 | 同步 JS 表达式可在哪里运行并得到结果 | [mcp.ts](../../src/sandbox/mcp.ts)、[check-server.ts](../../src/sandbox/check-server.ts) |
 | 可选 Shell 沙箱 | 允许执行命令时，命令能接触哪些宿主资源 | [沙箱提供商](../sandbox-providers.md) |
 
 MCP 在此处用于和独立检查进程交换请求、回执。MCP 是协议，隔离由其背后的执行环境提供。项目的基础 JS 检查在 QuickJS 中运行，范围小。多文件项目暂未开放 Shell。单文件沙箱的可选 Shell 需要另外配置隔离环境并逐次审批。Seatbelt 通过 macOS 进程规则限制命令可以访问的资源。Firecracker 在支持 KVM 的 Linux 宿主使用轻量虚拟机，额外需要镜像、宿主和资源回收配置。学习时先用基础检查验证可观察行为，再阅读两种 Shell 提供商的部署差别。

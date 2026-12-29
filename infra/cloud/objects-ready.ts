@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises'
-import { bucket } from '../../src/cloud/objects.ts'
+import { bucket } from '../../src/infra/objects.ts'
 import { checkObjects } from './check-objects.ts'
 
 const { TINY_S3_URL, TINY_BUCKET, TINY_S3_ID, TINY_S3_SECRET } = process.env

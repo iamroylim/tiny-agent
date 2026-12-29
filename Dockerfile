@@ -9,4 +9,4 @@ COPY docs/beginner ./docs/beginner
 COPY eval/suite.yaml ./eval/suite.yaml
 COPY infra/cloud/objects-ready.ts infra/cloud/check-objects.ts ./infra/cloud/
 USER node
-ENTRYPOINT ["node", "src/cloud/main.ts"]
+ENTRYPOINT ["node", "src/entrypoints/server.ts"]

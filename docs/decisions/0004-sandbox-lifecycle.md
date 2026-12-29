@@ -46,10 +46,10 @@ stateDiagram-v2
     Closed --> [*]
 ```
 
-1. [Worker](../../src/cloud/worker.ts) 为认领创建一个轻量句柄。首个文件调用才经过 [sandbox](../../src/cloud/sandbox.ts) 绑定。[owned](../../src/cloud/db.ts) 在短事务内锁住任务，核对租约。再检查 Attempt 仍活跃、当前 step 一致、未关闭且 ID 为空或匹配。不同 ID 的第二位竞争者拿不到绑定。
-2. 退出事务后调用 [startEnvd](../../src/cloud/envd.ts)。它创建独立工作根，空环境派生 Node 子进程。每个文件动作只拿到此次源码、调用与允许编辑的布尔值。执行后清理此次目录，结果重新由 Worker 发布。一次进程可以处理多个目录。
+1. [Worker](../../src/worker/runner.ts) 为认领创建一个轻量句柄。首个文件调用才经过 [sandbox](../../src/sandbox/binding.ts) 绑定。[owned](../../src/infra/db.ts) 在短事务内锁住任务，核对租约。再检查 Attempt 仍活跃、当前 step 一致、未关闭且 ID 为空或匹配。不同 ID 的第二位竞争者拿不到绑定。
+2. 退出事务后调用 [startEnvd](../../src/sandbox/envd.ts)。它创建独立工作根，空环境派生 Node 子进程。每个文件动作只拿到此次源码、调用与允许编辑的布尔值。执行后清理此次目录，结果重新由 Worker 发布。一次进程可以处理多个目录。
 3. 关闭时先禁止新调用，等已发出的绑定检查结束，再断开 IPC。子进程收到断连会取消在途 MCP 检查，原有 8 秒兜底限制仍在。正常关闭等待进程退出并清根目录，重复关闭复用同一个 Promise。`finally` 负责遗漏的异常路径。
-4. 收尾只更新原 `run_id + epoch + sandbox_id` 对应的 `sandbox_closed_at`。即使 B 已接管，A 的迟到回执也不能关闭 B。旧进程跑完一次计算仍可能发生，[发布](../../src/cloud/objects.ts)要再校验 PG 执行权。
+4. 收尾只更新原 `run_id + epoch + sandbox_id` 对应的 `sandbox_closed_at`。即使 B 已接管，A 的迟到回执也不能关闭 B。旧进程跑完一次计算仍可能发生，[发布](../../src/infra/objects.ts)要再校验 PG 执行权。
 5. 用户取消先改 PG，再发取消提示。Worker 收到提示后检查租约，通知丢失时仍有心跳。续租失败或 Worker 正常停机则停止派发并中止在途请求，未取消的 Run 留待租约到期后接管。流式文字和已发出的模型请求无法撤回。
 
 **如何判断进程是否真的回收？** 打开 Tiny Langfuse 的 Worker 节点，查看 `sandboxId / boundAt / closedAt`，再点工具节点核对 `sandboxId`。三个字段都为空代表没有登记。只有登记时间说明尚未确认关闭，可能仍在运行、启动失败、进程被强杀或回执写入失败。不能仅凭租约过期认定物理资源已释放。

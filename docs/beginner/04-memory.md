@@ -4,10 +4,10 @@
 
 | 数据 | 何时出现 | 从哪里追溯 |
 | --- | --- | --- |
-| 本会话历史 | 继续同一会话时，从当前已发布分支读取 | [sessions.ts](../../src/cloud/sessions.ts) |
-| 项目便签 | 你主动维护，随提交固定 | [knowledge.ts](../../src/cloud/knowledge.ts)、[db.ts](../../src/cloud/db.ts) |
-| 长期记忆或知识片段 | 已确认的资料与新任务相关时才召回 | [long-memory.ts](../../src/cloud/long-memory.ts)、[knowledge.ts](../../src/cloud/knowledge.ts) |
-| 上下文摘要 | 当步预算触发压缩时生成，可在本次 Run 内复用 | [context.ts](../../src/context.ts) |
+| 本会话历史 | 继续同一会话时，从当前已发布分支读取 | [sessions.ts](../../src/control/sessions.ts) |
+| 项目便签 | 你主动维护，随提交固定 | [knowledge.ts](../../src/domains/memory/knowledge.ts)、[db.ts](../../src/infra/db.ts) |
+| 长期记忆或知识片段 | 已确认的资料与新任务相关时才召回 | [long-memory.ts](../../src/domains/memory/long-memory.ts)、[knowledge.ts](../../src/domains/memory/knowledge.ts) |
+| 上下文摘要 | 当步预算触发压缩时生成，可在本次 Run 内复用 | [context.ts](../../src/core/context.ts) |
 
 ## 亲手加一条项目记忆和一个技能
 
@@ -19,7 +19,7 @@
 4. 发送「/review-code 金额 1234 应该显示成什么」。在「三维调试」点击「指令 · 记忆 · Skills」找本次技能回执，在「运行透视 → Message 列表」查看下一步发给模型的资料。显式选技能占用一次决策步，不需要为选择动作请求模型。
 5. 每一轮会固定开局资料。模型若在这一轮写入了新的指令文件，必须等修改被批准、这一轮成功发布，下一轮才会按新文件重新读取。旧检查点不追加入场时没有的指令。
 
-项目资料通过普通消息传入，不能授予新权限。受输入预算影响，部分资料可能被移出。每个资料文件最多 8 KiB，每个项目最多发现 12 个有效技能。源码见 [project-guidance.ts](../../src/project-guidance.ts)。
+项目资料通过普通消息传入，不能授予新权限。受输入预算影响，部分资料可能被移出。每个资料文件最多 8 KiB，每个项目最多发现 12 个有效技能。源码见 [project-guidance.ts](../../src/domains/project/guidance.ts)。
 
 ## 让一条经验走完生命周期
 

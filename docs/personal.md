@@ -37,11 +37,11 @@ TINY_PORT=4318 TINY_LAB_DIR="$HOME/.local/state/tiny-agent/personal-lab" npm run
 
 | 想验证什么 | 从哪里开始 |
 | --- | --- |
-| 通知、对话和定时检查如何进入同一队列 | [control.ts](../src/cloud/control.ts) 和 [db.ts](../src/cloud/db.ts) 的 `submit`、`dispatchDaily`。提交时冻结当轮偏好、时间和运行配置 |
-| 模型与离线决策在哪里分开 | [gateway.ts](../src/gateway.ts)、[personal.ts](../src/personal.ts) 的 `personalExample`。两者共享[上下文预算](../src/context.ts)和[循环保护](../src/runtime.ts) |
-| 为什么刷新后还在等待同一次审批 | [worker.ts](../src/cloud/worker.ts) 的 `execute` 和 [objects.ts](../src/cloud/objects.ts) 的 `publish`。执行前保存待调用参数，批准后按同一个调用 ID 恢复 |
-| 为什么写入后进程崩溃不会再订一次 | [cloud/personal.ts](../src/cloud/personal.ts) 的 `calendarTool`。持有有效租约的 Worker 在事务内锁定偏好行，先查调用回执，再查时间冲突并写入。日历记录本身就是回执 |
-| 如何复现写入成功、检查点却保存失败 | [personal.test.ts](../test/personal.test.ts) 中的对象存储故障用例让新 Worker 接管，断言数据库仍只有原来那一条记录 |
+| 通知、对话和定时检查如何进入同一队列 | [control.ts](../src/control/server.ts) 和 [db.ts](../src/infra/db.ts) 的 `submit`、`dispatchDaily`。提交时冻结当轮偏好、时间和运行配置 |
+| 模型与离线决策在哪里分开 | [gateway.ts](../src/llm/gateway.ts)、[personal.ts](../src/domains/personal/agent.ts) 的 `personalExample`。两者共享[上下文预算](../src/core/context.ts)和[循环保护](../src/core/runtime.ts) |
+| 为什么刷新后还在等待同一次审批 | [worker.ts](../src/worker/runner.ts) 的 `execute` 和 [objects.ts](../src/infra/objects.ts) 的 `publish`。执行前保存待调用参数，批准后按同一个调用 ID 恢复 |
+| 为什么写入后进程崩溃不会再订一次 | [cloud/personal.ts](../src/domains/personal/calendar.ts) 的 `calendarTool`。持有有效租约的 Worker 在事务内锁定偏好行，先查调用回执，再查时间冲突并写入。日历记录本身就是回执 |
+| 如何复现写入成功、检查点却保存失败 | [personal.test.ts](../test/domains/personal.test.ts) 中的对象存储故障用例让新 Worker 接管，断言数据库仍只有原来那一条记录 |
 
 个人日历一旦写入就独立于对话，取消运行不会撤回已完成的写入。当前版本只支持查询、添加与导出。以后接入外部日历时，还需要根据服务方能力处理请求去重和结果核对。
 

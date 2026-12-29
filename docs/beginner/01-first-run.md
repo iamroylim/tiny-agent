@@ -4,7 +4,7 @@
 
 ## 准备本机对话模型
 
-项目的对话网关支持两种本机服务。已有 Ollama 时，选择能够生成对话且支持工具调用的模型名。已有 OpenAI-compatible 服务时，用 `openai:模型名`，由兼容端点提供 Chat Completions。只提供 Embedding 的模型用于记忆检索，无法生成对话答复。安装、默认端口和启动参数见 [项目 README](../../README.md)，网关的选择逻辑见 [gateway.ts](../../src/gateway.ts)。
+项目的对话网关支持两种本机服务。已有 Ollama 时，选择能够生成对话且支持工具调用的模型名。已有 OpenAI-compatible 服务时，用 `openai:模型名`，由兼容端点提供 Chat Completions。只提供 Embedding 的模型用于记忆检索，无法生成对话答复。安装、默认端口和启动参数见 [项目 README](../../README.md)，网关的选择逻辑见 [gateway.ts](../../src/llm/gateway.ts)。
 
 ```sh
 # 首次使用，先启动本机 Ollama

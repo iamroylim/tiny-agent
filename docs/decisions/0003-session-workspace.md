@@ -8,7 +8,7 @@
 
 ## 1　先看同一次实验里的三个动作
 
-运行 `npm run experiment -- conversation`。用临时 PGlite、文件对象、真实 HTTP 请求和三个先后认领的 Worker 身份，复现[以下断言](../../test/cloud.test.ts#L438-L515)。A、B、C 可以是同一台电脑的同一段代码，差别在于持有的执行权。
+运行 `npm run experiment -- conversation`。用临时 PGlite、文件对象、真实 HTTP 请求和三个先后认领的 Worker 身份，复现[以下断言](../../test/cloud/cloud.test.ts#L438-L515)。A、B、C 可以是同一台电脑的同一段代码，差别在于持有的执行权。
 
 | 操作 | Run 的进度 | 会话 S 的头指针 | 下轮能看到的文件 |
 | --- | --- | --- | --- |
@@ -38,18 +38,18 @@ tiny_attempts (R2, epoch)
 
 ### 收件时锁住什么
 
-1. [收件](../../src/cloud/db.ts)校验幂等键和请求内容。带会话时，[reserveSession](../../src/cloud/sessions.ts)按需建立首版，锁住会话行，随后重新读活动任务和版本。先前的竞争事务可能刚刚提交。
-2. 版本不符，或已有排队、运行、待审批、被打断的任务，返回 409。[部分唯一索引](../../src/cloud/schema.sql#L28-L38)在数据库再守一次这个约束。等待审批会释放 Worker，但仍占住本会话的修改位置，避免用户审批的差异过时。
+1. [收件](../../src/infra/db.ts)校验幂等键和请求内容。带会话时，[reserveSession](../../src/control/sessions.ts)按需建立首版，锁住会话行，随后重新读活动任务和版本。先前的竞争事务可能刚刚提交。
+2. 版本不符，或已有排队、运行、待审批、被打断的任务，返回 409。[部分唯一索引](../../src/infra/schema.sql#L28-L38)在数据库再守一次这个约束。等待审批会释放 Worker，但仍占住本会话的修改位置，避免用户审批的差异过时。
 3. 记录 `session_id / parent_run_id / base_revision`。`context.base` 保存当前头的快照键与 ID。认领时从这个不可变的父指针出发，用递归查询恢复完整已发布问答，发送前再按[Token 预算](../context-engineering.md)组装。上一轮的权限、工具待办和预算都不继承。项目提示、资料与便签按新任务重新获取。
 
 ### 恢复时先读哪一份
 
-[Worker](../../src/cloud/worker.ts)优先读取本轮已提交的快照。只有尚无本轮快照时才用[基线](../../src/cloud/objects.ts)，核对来源任务 ID 和结束原因后取出源码。首轮使用会话创建时保存的初始源码。对象暂时读不到就保留错误，不能偷偷退回初始模板。旧会话里出过一次编辑许可，也不能据此批准新一轮动作。
+[Worker](../../src/worker/runner.ts)优先读取本轮已提交的快照。只有尚无本轮快照时才用[基线](../../src/infra/objects.ts)，核对来源任务 ID 和结束原因后取出源码。首轮使用会话创建时保存的初始源码。对象暂时读不到就保留错误，不能偷偷退回初始模板。旧会话里出过一次编辑许可，也不能据此批准新一轮动作。
 
 ### 发布和撤销为什么都要检查版本
 
-- **发布**　每次工具执行后先推进 Run 检查点，后续崩溃只影响当前 Run。主循环正常结束且已成功执行的编辑通过独立复核时，[release](../../src/cloud/db.ts)在同一事务核对执行权、父指针、版本和最终快照键，再写会话头、终态和事件。没有编辑也能发布问答。复核不通过时可查看候选源码，下一轮仍用旧版。
-- **撤销**　[undo](../../src/cloud/db.ts)锁住当下仍以目标 Run 为头且版本相同的会话。确认没有活动任务后，头改为父 Run，版本加一，写入撤销事件。下一轮沿新头提取历史，已经撤销的分支不再进入模型输入。
+- **发布**　每次工具执行后先推进 Run 检查点，后续崩溃只影响当前 Run。主循环正常结束且已成功执行的编辑通过独立复核时，[release](../../src/infra/db.ts)在同一事务核对执行权、父指针、版本和最终快照键，再写会话头、终态和事件。没有编辑也能发布问答。复核不通过时可查看候选源码，下一轮仍用旧版。
+- **撤销**　[undo](../../src/infra/db.ts)锁住当下仍以目标 Run 为头且版本相同的会话。确认没有活动任务后，头改为父 Run，版本加一，写入撤销事件。下一轮沿新头提取历史，已经撤销的分支不再进入模型输入。
 - **范围**　这只撤回当前问答分支与练习源码。原任务、Trace、评分、便签、已提交的独立知识条目和外部系统的副作用都不会被一并删除。需要彻底删除数据时，必须另行处理历史快照和观测记录。
 
 ## 3　把这套关系放到多机上
@@ -70,14 +70,14 @@ tiny_attempts (R2, epoch)
 
 ### 沙箱调用的七步
 
-以 R1 修复后的 `check_js` 为例。当前链路可读 [envd](../../src/cloud/envd.ts)、[MCP](../../src/mcp.ts) 与 [求值器](../../src/check-server.ts)。
+以 R1 修复后的 `check_js` 为例。当前链路可读 [envd](../../src/sandbox/envd.ts)、[MCP](../../src/sandbox/mcp.ts) 与 [求值器](../../src/sandbox/check-server.ts)。
 
 | 步骤 | 当前路径 | 可选远程实验的变化 |
 | --- | --- | --- |
 | 1　提出 | 第 5 次决策给出路径与检查表达式 | 模型无权指定主机和镜像 |
 | 2　保存 | 先将 R1/5 写进 pending，再执行 | 沿用同一业务检查点 |
 | 3　分派 | Worker 区分只读检查和替换，不把上一步的编辑许可传给检查 | 受信管理器再校验动作、环境版本与限额 |
-| 4　送达 | Worker 经 IPC 把源文件副本和调用交给 envd，由[工具层](../../src/tools.ts)校验参数与路径 | 受信 RPC 到 Host，再经 Unix socket 与 [vsock](https://github.com/firecracker-microvm/firecracker/blob/main/docs/vsock.md) 到 Guest |
+| 4　送达 | Worker 经 IPC 把源文件副本和调用交给 envd，由[工具层](../../src/core/tools.ts)校验参数与路径 | 受信 RPC 到 Host，再经 Unix socket 与 [vsock](https://github.com/firecracker-microvm/firecracker/blob/main/docs/vsock.md) 到 Guest |
 | 5　执行 | 临时目录内的受信工具通过 MCP stdio 调用 QuickJS | 固定运行环境只收本次材料，限制网络与资源 |
 | 6　回传 | 返回有界结果 `true`，清理临时目录 | 校验调用归属和输出，销毁写层，超时另行回收 |
 | 7　提交 | 保存工具结果并清掉 pending，校验租约后切换 Run 指针 | 过期响应不能发布。会话指针等整个任务结束再推进 |

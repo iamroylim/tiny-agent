@@ -43,7 +43,7 @@
 
 ## Worker 接口和 Trace
 
-工具目录可从 `src/orchestration/schema.ts` 导入 `teamTools`，主入口 `src/orchestration.ts` 也导出它。默认是否启用由 Worker 的运行配置决定。`runTeamTool` 接受 `call`、`callId`、完整 `turns`、`source`、`model`、可选 `route`、`enabledTools`、可选 `signal`、`db`、`runId`、`epoch` 和 `step`。它不会自行写入 PostgreSQL。
+工具目录可从 `src/core/orchestration/schema.ts` 导入 `teamTools`，主入口 `src/core/orchestration/index.ts` 也导出它。默认是否启用由 Worker 的运行配置决定。`runTeamTool` 接受 `call`、`callId`、完整 `turns`、`source`、`model`、可选 `route`、`enabledTools`、可选 `signal`、`db`、`runId`、`epoch` 和 `step`。它不会自行写入 PostgreSQL。
 
 ```ts
 const { teamSpans, ...result } = await runTeamTool(input)

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import type { Objects } from '../../src/cloud/objects.ts'
+import type { Objects } from '../../src/infra/objects.ts'
 
 export async function checkObjects(objects: Objects) {
   const key = '_tiny-check/' + randomUUID()

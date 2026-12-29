@@ -4,9 +4,9 @@
 
 ## 沿着一个工具请求读代码
 
-1. `#runs` 提交消息后，[控制面](../../src/cloud/control.ts) 接收请求，[任务数据库层](../../src/cloud/db.ts) 固定该次运行的配置、路由和输入。
-2. [Worker](../../src/cloud/worker.ts) 认领任务，把模型调用、工具执行和记录回调交给 [runLoop](../../src/runtime.ts)。读源码时先看它收到的 `decide`、`execute`、`journal` 三个参数。
-3. `decide` 经过 [模型网关](../../src/gateway.ts)，输出文字答案或结构化工具调用。用 OpenAI-compatible 或 Ollama 时，适配器负责把逻辑消息转换成各自的协议。备用路由需要重新按实际候选的限制计算预算。
+1. `#runs` 提交消息后，[控制面](../../src/control/server.ts) 接收请求，[任务数据库层](../../src/infra/db.ts) 固定该次运行的配置、路由和输入。
+2. [Worker](../../src/worker/runner.ts) 认领任务，把模型调用、工具执行和记录回调交给 [runLoop](../../src/core/runtime.ts)。读源码时先看它收到的 `decide`、`execute`、`journal` 三个参数。
+3. `decide` 经过 [模型网关](../../src/llm/gateway.ts)，输出文字答案或结构化工具调用。用 OpenAI-compatible 或 Ollama 时，适配器负责把逻辑消息转换成各自的协议。备用路由需要重新按实际候选的限制计算预算。
 4. 循环先记录待处理动作，再由 `execute` 判断工具是否启用，是否需要审批，参数是否符合规则。如果获准执行，宿主产生一份工具回执。`journal` 持久化状态，下一步会将仍在预算内的结果交给模型。
 5. 模型给出答案时，运行进入终态。达到最大步数、连续请求同一个工具和参数、或反复得到已有的结果时，循环也能停止。
 

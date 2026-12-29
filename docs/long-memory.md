@@ -47,7 +47,7 @@ TINY_MEMORY_EMBED_MODEL=bge-m3:latest npm run lab
 | `POST /library/memory/search` | `{ query }`，返回模式、降级原因、预算和候选分数 |
 | `POST /library/memory/index` | `{}`，补建一批已确认资料的向量 |
 
-控制台沿用本机同源 Studio 的信任边界。一套数据库服务一个项目。`web/memory.js` 导出 `memoryPanel(view, api)`；其中 `api(path, body?)` 按现有控制台约定执行 GET 或 POST。旧知识库的人工资料预览继续使用 `/library/retrieve` 的关键词分数。
+控制台沿用本机同源 Studio 的信任边界。一套数据库服务一个项目。`web/scripts/memory.js` 导出 `memoryPanel(view, api)`；其中 `api(path, body?)` 按现有控制台约定执行 GET 或 POST。旧知识库的人工资料预览继续使用 `/library/retrieve` 的关键词分数。
 
 ## 专项验证
 

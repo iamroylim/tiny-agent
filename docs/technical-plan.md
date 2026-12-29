@@ -54,19 +54,19 @@
 
 | 入口和所有者 | 输入 → 输出 | 不能越过的边界 |
 | --- | --- | --- |
-| [Web Console](../web/runs.js) | 用户任务、审批选择、事件游标 → 任务详情与差异 | 刷新后重取服务端状态。浏览器缓存的提案不授予权限 |
-| [Control](../src/cloud/control.ts) | 本机 HTTP、SSE → Run、命令回执、事件流 | 校验 Host、Origin、请求体与状态。无身份体系，禁止公网部署 |
-| [知识与记忆](../src/cloud/knowledge.ts) | 提示版本、项目便签、已确认资料 → 有界上下文 | 新 Run 固定输入，旧 Run 恢复不重新检索。记忆没有工具权限 |
-| [队列与执行权](../src/cloud/db.ts) | 幂等键 → Run，认领 → Attempt | 唯一键防重复收件，租约和 epoch 拒绝失效写入 |
-| [会话](../src/cloud/sessions.ts) | 会话 ID 与预期版本 → 当前基线、活动任务与历史 | 同时只允许一个未结束任务。发布与撤销都必须检查当前版本和头指针 |
-| [Worker / Harness](../src/cloud/worker.ts) | 已认领任务与快照 → 三个回调、续租、复核、终态 | 等待人时释放租约。调用模型、沙箱和对象 I/O 都退出 SQL 事务后执行 |
-| [Runtime](../src/runtime.ts) | Run + Decide + Execute + Journal → end | 只决定何时做下一步。无数据库连接、网络凭据或进程管理 |
-| [路由](../src/router.ts) | 命名配置和工具能力 → 最多两个合格候选 | 仅明确繁忙响应允许切换一次。流式成功响应中断后不拼接另一份答案 |
-| [网关](../src/gateway.ts)与[上下文](../src/context.ts) | 历史、工具描述 → 一个提案或答案，另报用量与可选增量 | 拒绝一次多调用和损坏的响应。离线脚本用于复现，无法衡量模型质量 |
-| [工具与技能](../src/tools.ts) | 结构化调用 → 校验后的动作或拒绝结果 | 模型先看到技能描述，按名取正文。Skill 无法安装新命令或提升权限 |
-| [envd](../src/cloud/envd.ts)与 [MCP](../src/mcp.ts) | 授权、源码、调用 → 结果和新副本 | envd 处理文件工具。MCP 运行受信服务，只有指定的同步 JS 进入 QuickJS |
-| [复核](../src/learning.ts) | 最终源码 → 独立检查和 checks 分 | 只读、固定测试、独立预算。复核直接走 MCP，不拿主任务编辑权限 |
-| [观测](../src/cloud/trace.ts)与[评测](../src/cloud/evals.ts) | Run 或 Cell → Trace、评分、矩阵 | 评测走 Control 内的基线或纯文本模型接口，不能调 Agent 工具 |
+| [Web Console](../web/scripts/runs.js) | 用户任务、审批选择、事件游标 → 任务详情与差异 | 刷新后重取服务端状态。浏览器缓存的提案不授予权限 |
+| [Control](../src/control/server.ts) | 本机 HTTP、SSE → Run、命令回执、事件流 | 校验 Host、Origin、请求体与状态。无身份体系，禁止公网部署 |
+| [知识与记忆](../src/domains/memory/knowledge.ts) | 提示版本、项目便签、已确认资料 → 有界上下文 | 新 Run 固定输入，旧 Run 恢复不重新检索。记忆没有工具权限 |
+| [队列与执行权](../src/infra/db.ts) | 幂等键 → Run，认领 → Attempt | 唯一键防重复收件，租约和 epoch 拒绝失效写入 |
+| [会话](../src/control/sessions.ts) | 会话 ID 与预期版本 → 当前基线、活动任务与历史 | 同时只允许一个未结束任务。发布与撤销都必须检查当前版本和头指针 |
+| [Worker / Harness](../src/worker/runner.ts) | 已认领任务与快照 → 三个回调、续租、复核、终态 | 等待人时释放租约。调用模型、沙箱和对象 I/O 都退出 SQL 事务后执行 |
+| [Runtime](../src/core/runtime.ts) | Run + Decide + Execute + Journal → end | 只决定何时做下一步。无数据库连接、网络凭据或进程管理 |
+| [路由](../src/llm/router.ts) | 命名配置和工具能力 → 最多两个合格候选 | 仅明确繁忙响应允许切换一次。流式成功响应中断后不拼接另一份答案 |
+| [网关](../src/llm/gateway.ts)与[上下文](../src/core/context.ts) | 历史、工具描述 → 一个提案或答案，另报用量与可选增量 | 拒绝一次多调用和损坏的响应。离线脚本用于复现，无法衡量模型质量 |
+| [工具与技能](../src/core/tools.ts) | 结构化调用 → 校验后的动作或拒绝结果 | 模型先看到技能描述，按名取正文。Skill 无法安装新命令或提升权限 |
+| [envd](../src/sandbox/envd.ts)与 [MCP](../src/sandbox/mcp.ts) | 授权、源码、调用 → 结果和新副本 | envd 处理文件工具。MCP 运行受信服务，只有指定的同步 JS 进入 QuickJS |
+| [复核](../src/core/learning.ts) | 最终源码 → 独立检查和 checks 分 | 只读、固定测试、独立预算。复核直接走 MCP，不拿主任务编辑权限 |
+| [观测](../src/observability/trace.ts)与[评测](../src/observability/evals.ts) | Run 或 Cell → Trace、评分、矩阵 | 评测走 Control 内的基线或纯文本模型接口，不能调 Agent 工具 |
 
 <a id="publish"></a>
 ## 3　数据怎么才算生效
@@ -77,7 +77,7 @@
 
 **排队和提交分开处理。** 两个 Worker 同时抢任务时，[SKIP LOCKED](https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE) 可以跳过已锁行。事务提交后行锁已释放，随后十几秒的执行权要靠租约维持。只检查租约还不够，旧 Worker 可能把新 Worker 续的租约误当成自己的。每次发布都必须同时检查 Run ID、epoch、running 和数据库时钟下的截止时间。
 
-**一次发布的顺序**见 [publish](../src/cloud/objects.ts) 和 [owned](../src/cloud/db.ts)。
+**一次发布的顺序**见 [publish](../src/infra/objects.ts) 和 [owned](../src/infra/db.ts)。
 
 1. 先在 `tiny_objects` 登记随机键，再向对象存储写入压缩的 `{run, source}`。新键配合 [S3 条件创建](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) 避免覆盖旧版本。S3 兼容服务需单独验证条件写行为。
 2. 在短事务中锁定 Run 并验证执行权，更新 `snapshot`、`steps` 与已消费的审批。新步骤同时登记 dispatch，事务提交是该快照对系统生效的时点。
@@ -102,7 +102,7 @@
 | 能力 | 实现 | 复现 |
 | --- | --- | --- |
 | 上下文 | 双 BPE 分词器、路由目标预算、头尾裁剪、成对切分、可选模型摘要、保存和复用摘要 | [上下文实验](context-engineering.md)，`npm run experiment -- context` |
-| 断点和故障 | 将单步暂停、工具结果和子任务 Span 与检查点指针一起提交。可以模拟首次租约到期 | [故障与恢复测试](../test/inspection.test.ts)，`npm run experiment -- debug` |
+| 断点和故障 | 将单步暂停、工具结果和子任务 Span 与检查点指针一起提交。可以模拟首次租约到期 | [故障与恢复测试](../test/cloud/inspection.test.ts)，`npm run experiment -- debug` |
 | 计划与并发 | 版本化计划、只读子任务、独立预算、限时、取消与聚合 | [编排](orchestration.md)，`npm run experiment -- team` |
 | 记忆 | 回归证据进入候选，确认、撤回、原子更正。可选 Ollama 与 pgvector，词面与向量按名次融合 | [长期记忆](long-memory.md)，`npm run experiment -- recall` |
 | 观测与对象故障 | 观测用保存点隔离。源码暂不可读仍展示事件和状态，禁止批准，允许拒绝或取消。超过 32 KiB 的检查器输入转存对象 | `npm run experiment -- debug` |

@@ -6,11 +6,11 @@
 
 | 组件 | 在这套系统里负责什么 | 源码 |
 | --- | --- | --- |
-| Console 与控制面 | 收任务和审批、读取状态、通过 SSE 通知页面 | [control.ts](../../src/cloud/control.ts) |
-| Worker | 认领任务、恢复检查点、运行循环和提交结果 | [worker.ts](../../src/cloud/worker.ts) |
-| PostgreSQL 或 Lab 的 PGlite | 任务、会话、租约、事件、配置与检查点指针 | [db.ts](../../src/cloud/db.ts)、[lab.ts](../../src/cloud/lab.ts) |
-| 本地对象目录、S3 或 OSS | 保存不可变的检查点内容及需要独立保存的大上下文快照 | [objects.ts](../../src/cloud/objects.ts)、[oss.ts](../../src/cloud/oss.ts) |
-| Redis（云端模式可用时） | 唤醒 Worker、推动事件刷新及转发文本增量。缺失时由数据库扫描承担恢复必需的调度 | [bus.ts](../../src/cloud/bus.ts) |
+| Console 与控制面 | 收任务和审批、读取状态、通过 SSE 通知页面 | [control.ts](../../src/control/server.ts) |
+| Worker | 认领任务、恢复检查点、运行循环和提交结果 | [worker.ts](../../src/worker/runner.ts) |
+| PostgreSQL 或 Lab 的 PGlite | 任务、会话、租约、事件、配置与检查点指针 | [db.ts](../../src/infra/db.ts)、[lab.ts](../../src/infra/bootstrap.ts) |
+| 本地对象目录、S3 或 OSS | 保存不可变的检查点内容及需要独立保存的大上下文快照 | [objects.ts](../../src/infra/objects.ts)、[oss.ts](../../src/infra/oss.ts) |
+| Redis（云端模式可用时） | 唤醒 Worker、推动事件刷新及转发文本增量。缺失时由数据库扫描承担恢复必需的调度 | [bus.ts](../../src/infra/bus.ts) |
 
 从 `#flow` 打开一条已完成 Run，按记录核对提交、模型决策、工具和保存的先后关系。模型返回文字增量说明响应正在发生。最终状态与检查点指针才决定这次结果是否已经提交。
 
@@ -36,7 +36,7 @@ npm run experiment -- zombie-worker
 
 - `#traces` 是单次运行的执行证据。Trace 可以列出父子跨度、用量、耗时、调用结果和状态。先定位具体失败的步骤，再回工作区和上下文确认输入与结果。
 - `#eval` 用一组固定输入和断言比较提示或提供商。给正确结果写能失败的断言，例如「既加上正数，又覆盖异号抵消」。一个文本回显基线适合检验断言是否接通，真实质量要用代表实际问题的任务来测。
-- 代码对应 [trace.ts](../../src/cloud/trace.ts)、[evals.ts](../../src/cloud/evals.ts)、[promptfoo.ts](../../src/promptfoo.ts)。这些是仓库内为教学构建的观测和评测实现。可运行 `npm run eval` 或 `npm run promptfoo` 观察结果。
+- 代码对应 [trace.ts](../../src/observability/trace.ts)、[evals.ts](../../src/observability/evals.ts)、[promptfoo.ts](../../src/observability/promptfoo.ts)。这些是仓库内为教学构建的观测和评测实现。可运行 `npm run eval` 或 `npm run promptfoo` 观察结果。
 
 **面试示范**
 
