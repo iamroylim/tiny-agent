@@ -11,6 +11,8 @@ Control/Worker decoupling · PostgreSQL lease &amp; fencing tokens · Immutable 
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17%20%2F%20PGlite-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+English | [简体中文](README.zh-CN.md)
+
 </div>
 
 ---
