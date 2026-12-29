@@ -1,0 +1,71 @@
+name: tiny-agent-lab
+x-s3: &s3
+  TINY_BUCKET: tinylab
+  TINY_S3_URL: http://objects:8333
+  TINY_S3_ID: tiny-local
+  TINY_S3_SECRET: ${TINY_LAB_SECRET:?Start with npm run cloud}
+x-app: &app
+  build: .
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+x-service: &service
+  <<: *app
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+  environment:
+    <<: *s3
+    TINY_BIND: 0.0.0.0
+    TINY_MODEL: offline
+    TINY_PG_URL: postgresql://postgres@pg:5432/postgres
+    TINY_REDIS_URL: redis://redis:6379
+  depends_on:
+    pg: {condition: service_healthy}
+    objects-ready: {condition: service_completed_successfully}
+  restart: on-failure:3
+
+services:
+  pg:
+    image: postgres:17-alpine
+    # Local experiment only. No database port is published.
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes: ["database:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  objects:
+    image: chrislusf/seaweedfs:4.59
+    command: ["mini", "-dir=/data", "-bucket=tinylab", "-admin.ui=false", "-mq.broker=false", "-master.telemetry=false", "-master.volumeSizeLimitMB=32", "-volume.max=8"]
+    environment:
+      AWS_ACCESS_KEY_ID: tiny-local
+      AWS_SECRET_ACCESS_KEY: ${TINY_LAB_SECRET:?Start with npm run cloud}
+    volumes: ["objects:/data"]
+  objects-ready:
+    <<: *app
+    entrypoint: ["node", "infra/cloud/objects-ready.ts"]
+    environment: *s3
+    depends_on:
+      objects: {condition: service_started}
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+  control:
+    <<: *service
+    command: ["control"]
+    ports:
+      - target: 4317
+        published: "${TINY_LAB_PORT:-4317}"
+        host_ip: 127.0.0.1
+  worker:
+    <<: *service
+    command: ["worker"]
+    deploy:
+      replicas: 2
+
+volumes:
+  database:
+  objects:

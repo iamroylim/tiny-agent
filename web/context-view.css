@@ -1,0 +1,272 @@
+.cx-view {
+  --cx-input: #4f46e5;
+  --cx-reserve: #137e73;
+  --cx-margin: #97a2b4;
+  --cx-original: #64748b;
+  --cx-tint: #f5f6fa;
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.cx-heading,
+.cx-mode,
+.cx-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.cx-heading {
+  justify-content: space-between;
+  align-items: flex-start;
+}
+
+.cx-heading h1 {
+  margin: 0;
+  font-size: clamp(23px, 3vw, 30px);
+}
+
+.cx-heading h2 {
+  margin-bottom: 3px;
+  font-size: 18px;
+}
+
+.cx-mode {
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--cx-tint);
+}
+
+.cx-mode button {
+  border-color: transparent;
+  background: transparent;
+}
+
+.cx-mode button[aria-pressed="true"] {
+  color: #3730a3;
+  border-color: #d0cff2;
+  background: var(--panel);
+}
+
+.cx-stack,
+.cx-card {
+  display: grid;
+  align-content: start;
+  min-width: 0;
+}
+
+.cx-stack {
+  gap: 16px;
+}
+
+.cx-card {
+  gap: 12px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel);
+}
+
+.cx-card h3 {
+  font-size: 15px;
+}
+
+.cx-view p,
+.cx-view dd,
+.cx-view summary,
+.cx-view code {
+  overflow-wrap: anywhere;
+}
+
+.cx-field {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  color: var(--muted);
+}
+
+.cx-field :is(select, input) {
+  width: 100%;
+  min-width: 0;
+  color: var(--ink);
+}
+
+.cx-controls select {
+  max-width: 660px;
+  text-overflow: ellipsis;
+}
+
+.cx-run select {
+  max-width: 320px;
+}
+
+.cx-controls [data-cx-run-list]:empty,
+.cx-view [data-cx-sim-status]:empty {
+  display: none;
+}
+
+.cx-task {
+  padding-left: 12px;
+  border-left: 2px solid #b3b5f2;
+  white-space: pre-wrap;
+}
+
+.cx-split,
+.cx-budget-fields,
+.cx-metrics {
+  display: grid;
+  gap: 10px;
+}
+
+.cx-split {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.cx-budget-fields,
+.cx-metrics {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 148px), 1fr));
+}
+
+.cx-view dl {
+  margin: 0;
+}
+
+.cx-view dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.cx-view dd {
+  margin: 2px 0 0;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.cx-metrics > div {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--cx-tint);
+}
+
+.cx-chart {
+  display: grid;
+  gap: 12px;
+}
+
+.cx-chart-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 5px 10px;
+}
+
+.cx-chart-row strong {
+  font: 600 13px var(--mono);
+}
+
+.cx-track {
+  display: flex;
+  position: relative;
+  grid-column: 1 / -1;
+  height: 9px;
+  border-radius: 4px;
+  background: #e9edf4;
+}
+
+.cx-fill {
+  display: block;
+  min-width: 0;
+}
+
+.cx-fill:first-child { border-radius: 4px 0 0 4px; }
+.cx-fill:last-of-type { border-radius: 0 4px 4px 0; }
+.cx-fill:only-child { border-radius: 4px; }
+.cx-input { background: var(--cx-input); }
+.cx-output { background: var(--cx-reserve); }
+.cx-margin { background: var(--cx-margin); }
+.cx-original { background: var(--cx-original); }
+
+.cx-trigger {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  border-left: 2px dashed #252943;
+}
+
+.cx-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px 18px;
+}
+
+.cx-legend > div {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.cx-legend dt::before {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 5px;
+  border-radius: 2px;
+  background: var(--cx-input);
+  content: "";
+}
+
+.cx-legend > div:nth-child(2) dt::before { background: var(--cx-reserve); }
+.cx-legend > div:nth-child(3) dt::before { background: var(--cx-margin); }
+
+.cx-chart-note,
+.cx-empty {
+  color: var(--muted);
+}
+
+.cx-empty {
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--cx-tint);
+}
+
+.cx-view details {
+  min-width: 0;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+.cx-view details p {
+  margin-top: 6px;
+}
+
+.cx-view pre {
+  max-height: 310px;
+  overflow: auto;
+}
+
+.cx-original-text {
+  margin-top: 8px;
+}
+
+.cx-routes {
+  margin: 6px 0;
+  padding-left: 24px;
+}
+
+@media (max-width: 720px) {
+  .cx-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 480px) {
+  .cx-card {
+    padding: 12px;
+  }
+}

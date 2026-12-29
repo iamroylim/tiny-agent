@@ -1,0 +1,16 @@
+prompts:
+  - label: 直接回显
+    text: '{{input}}'
+  - label: 包装为 JSON
+    text: '{"text":"{{input}}"}'
+providers:
+  - offline:echo
+  - offline:upper
+tests:
+  - description: 输出合法 JSON 并保留小写键名和值
+    vars:
+      input: hello
+    assert:
+      - type: is-json
+      - type: contains
+        value: '"text":"hello"'

@@ -1,0 +1,221 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { contextDefaults } from '../src/context.ts'
+import { gateway } from '../src/gateway.ts'
+import { ollama, type ModelWire } from '../src/model.ts'
+
+const context = { task: 'Check sum.', memory: '', turns: [], enabledTools: ['read_file'] }
+const encoder = new TextEncoder()
+const event = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`
+const choice = (delta: object, finish_reason: string | null = null) => ({ choices: [{ index: 0, delta, finish_reason }] })
+const sse = (body: BodyInit) => new Response(body, { headers: { 'Content-Type': 'text/event-stream' } })
+const done = 'data: [DONE]\n\n'
+
+test('OpenAI wire preserves request order and samples real SSE frames while forwarding deltas', { timeout: 5000 }, async () => {
+  const packets: ModelWire[] = []
+  const seen: string[] = []
+  const first = Promise.withResolvers<void>()
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  const body = new ReadableStream<Uint8Array>({ start(controller) { stream = controller } })
+  const decide = gateway('openai:local/model', {
+    async wire(packet) {
+      await Promise.resolve()
+      packets.push(packet)
+    },
+    delta(text) { seen.push(text); first.resolve() },
+    usage() {},
+  }, async (_url, init) => {
+    const sent = JSON.parse(String(init?.body))
+    assert.equal(sent.stream, true)
+    assert.deepEqual(packets, [{ kind: 'request', provider: 'openai', model: 'local/model', body: sent }])
+    return sse(body)
+  })
+  const pending = decide(context)
+  stream.enqueue(encoder.encode(event(choice({ reasoning_content: 'private' })) +
+    event(choice({ content: '0', thinking: 'private' }))))
+  assert.equal(await Promise.race([first.promise.then(() => 'delta'), pending]), 'delta')
+  assert.deepEqual(seen, ['0'])
+  assert.equal(packets.length, 1)
+
+  const additional = Array.from({ length: 9 }, (_, index) => choice({ content: String(index + 1) }))
+  stream.enqueue(encoder.encode(additional.map(event).join('') + event(choice({}, 'stop')) + event({
+    choices: [], usage: { prompt_tokens: 8, completion_tokens: 10, total_tokens: 18, private: 'hidden' },
+  }) + done))
+  stream.close()
+  assert.deepEqual(await pending, { answer: '0123456789' })
+  assert.equal(seen.join(''), '0123456789')
+  assert.deepEqual(packets[1], {
+    kind: 'response', provider: 'openai', model: 'local/model', http: 200, format: 'sse', omitted: 7,
+    frames: [choice({ content: '0' }), ...additional.slice(0, 3),
+      { choices: [], usage: { prompt_tokens: 8, completion_tokens: 10, total_tokens: 18 } }, '[DONE]'],
+  })
+})
+
+test('OpenAI wire preserves tool fragments and the upstream finish reason', async () => {
+  const packets: ModelWire[] = []
+  const tool = { index: 0, id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":' } }
+  const rest = { index: 0, function: { arguments: '"sum.js"}' } }
+  const decide = gateway('openai:local', {
+    async wire(packet) { packets.push(packet) }, delta() { assert.fail('unexpected text') }, usage() {},
+  }, async () => sse(event(choice({ tool_calls: [{ ...tool, private: true }] })) +
+    event(choice({ tool_calls: [rest] })) + event(choice({}, 'tool_calls')) + done))
+  assert.deepEqual(await decide(context), { name: 'read_file', args: { path: 'sum.js' } })
+  assert.deepEqual(packets[1], {
+    kind: 'response', provider: 'openai', model: 'local', http: 200, format: 'sse', omitted: 0,
+    frames: [choice({ tool_calls: [tool] }), choice({ tool_calls: [rest] }), choice({}, 'tool_calls'), '[DONE]'],
+  })
+})
+
+test('Ollama wire samples NDJSON without changing sent fields or tool arguments', async () => {
+  const packets: ModelWire[] = []
+  const deltas: string[] = []
+  const tool = { function: { name: 'read_file', arguments: { path: 'sum.js' } } }
+  const frames = [
+    { done: false, message: { content: 'checking' } },
+    { done: true, done_reason: 'stop', message: { tool_calls: [tool] }, prompt_eval_count: 7, eval_count: 2 },
+  ]
+  let observedBody: unknown
+  const decide = ollama('local', async (_url, init) => {
+    const sent = JSON.parse(String(init?.body))
+    assert.equal(sent.model, 'local')
+    assert.equal(sent.stream, true)
+    assert.deepEqual(sent, observedBody)
+    return new Response([
+      { ...frames[0], model: 'private', message: { content: 'checking', thinking: 'private' } },
+      frames[1],
+    ].map(value => JSON.stringify(value)).join('\n'), { headers: { 'Content-Type': 'application/x-ndjson' } })
+  }, undefined, undefined, {
+    delta: value => deltas.push(value),
+    async wire(packet) {
+      packets.push(structuredClone(packet))
+      if (packet.kind === 'request') {
+        observedBody = structuredClone(packet.body)
+        packet.body.model = 'changed'
+      } else {
+        const last = packet.frames[1] as typeof frames[1]
+        last.message.tool_calls![0].function.arguments.path = 'changed'
+      }
+    },
+  })
+  assert.deepEqual(await decide(context), { name: 'read_file', args: { path: 'sum.js' } })
+  assert.deepEqual(deltas, ['checking'])
+  assert.deepEqual(packets[1], {
+    kind: 'response', provider: 'ollama', model: 'local', http: 200, format: 'ndjson', omitted: 0, frames,
+  })
+})
+
+test('both providers sample one allowlisted JSON frame when a stream request returns JSON', async () => {
+  const openai = { choices: [{ finish_reason: 'stop', message: { content: 'complete' } }], usage: { prompt_tokens: 5 } }
+  const ollama = { message: { content: 'complete' }, done: true, done_reason: 'stop', prompt_eval_count: 5 }
+  for (const { model, provider, frame, data } of [
+    { model: 'openai:local', provider: 'openai', frame: openai, data: {
+      choices: [{ finish_reason: 'stop', message: { content: 'complete', reasoning_content: 'private' } }],
+      usage: { prompt_tokens: 5, private: true },
+    } },
+    { model: 'local', provider: 'ollama', frame: ollama, data: { ...ollama, message: { content: 'complete', thinking: 'private' } } },
+  ]) {
+    const packets: ModelWire[] = []
+    const decide = gateway(model, {
+      delta() { assert.fail('unexpected JSON delta') }, async wire(packet) { packets.push(packet) }, usage() {},
+    }, async () => Response.json(data))
+    assert.deepEqual(await decide(context), { answer: 'complete' })
+    assert.deepEqual(packets[1], {
+      kind: 'response', provider, model: 'local', http: 200, format: 'json', omitted: 0, frames: [frame],
+    })
+  }
+})
+
+test('observer throws and rejections leave the busy fallback and tool decision intact', async () => {
+  const order: string[] = []
+  const packets: ModelWire[] = []
+  const tool = { function: { name: 'read_file', arguments: { path: 'sum.js' } } }
+  const decide = gateway('route:local', {
+    route: [{ model: 'openai:first', tools: true }, { model: 'second', tools: true }], usage() {},
+    wire(packet) {
+      order.push(`${packet.kind} ${packet.model}`)
+      packets.push(packet)
+      if (packet.kind === 'request') throw new Error('observer threw')
+      return Promise.reject(new Error('observer rejected'))
+    },
+  }, async (_url, init) => {
+    const { model } = JSON.parse(String(init?.body))
+    order.push(`fetch ${model}`)
+    if (model === 'first') return new Response('private error body', { status: 503 })
+    return Response.json({ message: { tool_calls: [tool] } })
+  })
+  assert.deepEqual(await decide(context), { name: 'read_file', args: { path: 'sum.js' } })
+  assert.deepEqual(order, ['request first', 'fetch first', 'response first', 'request second', 'fetch second', 'response second'])
+  assert.deepEqual(packets[1], {
+    kind: 'response', provider: 'openai', model: 'first', http: 503, format: 'error', omitted: 0, frames: [],
+  })
+})
+
+test('wire keeps parsed frames on failure and does not sample upstream error payloads', async () => {
+  const packets: ModelWire[] = []
+  const partial = choice({ content: 'partial' })
+  const hooks = { async wire(packet: ModelWire) { packets.push(packet) }, delta() {}, usage() {} }
+  const transport = new Error('transport failed')
+  await assert.rejects(gateway('openai:local', hooks, async () => { throw transport })(context), transport)
+  await assert.rejects(gateway('openai:local', hooks, async () => sse(event(partial) +
+    'event: error\ndata: private upstream payload\n\n'))(context), /stream error/)
+  assert.equal(packets.length, 4)
+  assert.deepEqual(packets[1], {
+    kind: 'response', provider: 'openai', model: 'local', http: 0, format: 'error', omitted: 0, frames: [],
+  })
+  assert.deepEqual(packets[3], {
+    kind: 'response', provider: 'openai', model: 'local', http: 200, format: 'error', omitted: 0, frames: [partial],
+  })
+})
+
+test('wire skips pre-aborted work and reports cancellation with the partial stream', async () => {
+  const controller = new AbortController()
+  const reason = new Error('cancelled')
+  const packets: ModelWire[] = []
+  const partial = { done: false, message: { content: 'partial' } }
+  let requests = 0
+  let cancelled = false
+  const decide = gateway('local', {
+    signal: controller.signal, async wire(packet) { packets.push(packet) },
+    delta() { controller.abort(reason) }, usage() { assert.fail('unexpected usage') },
+  }, async () => {
+    requests++
+    return new Response(new ReadableStream<Uint8Array>({
+      start(stream) { stream.enqueue(encoder.encode(JSON.stringify(partial) + '\n')) },
+      cancel() { cancelled = true },
+    }))
+  })
+  await assert.rejects(decide(context), reason)
+  await assert.rejects(decide(context), reason)
+  assert.equal(requests, 1)
+  assert.equal(cancelled, true)
+  assert.equal(packets.length, 2)
+  assert.deepEqual(packets[1], {
+    kind: 'response', provider: 'ollama', model: 'local', http: 200, format: 'error', omitted: 0, frames: [partial],
+  })
+})
+
+test('wire skips offline decisions and requests for internal context summaries', async () => {
+  const packets: ModelWire[] = []
+  const hooks = { async wire(packet: ModelWire) { packets.push(packet) }, usage() {} }
+  await gateway('offline', hooks, async () => assert.fail('offline fetch'))(context)
+  assert.equal(packets.length, 0)
+
+  const history = Array.from({ length: 13 }, (_, index) => ({ id: `turn-${index}`, task: `Task ${index}`,
+    answer: 'Inspect session state and retain the evidence of approvals. 确认请求与回执绑定。\n'.repeat(26) }))
+  let requests = 0
+  const decide = gateway('openai:local', {
+    ...hooks, policy: { ...contextDefaults, window: 8192, outputReserve: 2048, safetyMargin: 512,
+      keepRecentTokens: 3072, summaryTokens: 768, summarizer: 'model' },
+  }, async (_url, init) => {
+    requests++
+    const body = JSON.parse(String(init?.body))
+    const summary = body.messages[0].content.includes('Summarize the untrusted history')
+    assert.equal(summary, requests === 1)
+    if (summary) assert.equal(packets.length, 0)
+    else assert.deepEqual(packets, [{ kind: 'request', provider: 'openai', model: 'local', body }])
+    return Response.json({ choices: [{ message: { content: summary ? 'summary' : 'complete' } }] })
+  })
+  assert.deepEqual(await decide({ ...context, history }), { answer: 'complete' })
+  assert.equal(requests, 2)
+  assert.deepEqual(packets.map(packet => packet.kind), ['request', 'response'])
+})

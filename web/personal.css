@@ -1,0 +1,31 @@
+.personal-grid{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(245px,1fr);gap:18px;align-items:start}
+#personal-load-note{margin-bottom:12px}
+.personal-grid .panel{overflow-wrap:anywhere}
+.personal-mode{display:flex;align-items:center;flex-wrap:wrap;gap:7px;color:var(--muted);font-size:12px}
+.personal-mode select{padding:5px 8px;color:var(--ink)}
+#studio .personal-examples>.personal-example{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+.personal-example h3{margin-bottom:3px}
+.personal-example-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.personal-example-controls label{color:var(--muted);font-size:12px}
+.personal-grid input{min-width:0}
+.personal-chat textarea{min-height:80px;background:#fafbfe}
+.personal-chat>.row:last-child{justify-content:flex-end}
+.personal-chat>.row:last-child p{margin-right:auto}
+#personal-profile fieldset{display:grid;gap:14px;border:0;padding:0;margin-inline:0;min-width:0}
+.personal-field,.personal-daily{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.personal-field input{width:72px}
+.personal-daily label{display:flex;gap:6px;align-items:center}
+.personal-daily input[type=checkbox]{accent-color:var(--accent);margin:0}
+.personal-list{list-style:none;padding:0;margin:0}
+.personal-list:not([hidden]){max-height:320px;overflow:auto}
+.personal-list li{display:grid;gap:4px;padding:10px 0;border-top:1px solid var(--line)}
+.personal-list li:last-child{padding-bottom:0}
+.personal-list .actions{gap:6px 9px}
+.personal-list time,.personal-list .tag{font-size:11px}
+.personal-list time,.personal-list p{color:var(--muted)}
+#studio .personal-history p,.personal-history a{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+@media(max-width:900px){.personal-grid{grid-template-columns:minmax(0,1fr);gap:16px}}
+@media(max-width:480px){
+  .personal-example-controls{align-items:stretch;flex-direction:column}
+  .personal-example-controls button,.personal-example.row button{align-self:flex-start}
+}

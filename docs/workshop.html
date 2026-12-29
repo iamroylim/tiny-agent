@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tiny Agent · 六个案例读懂运行原理</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.7 var(--font-sans,system-ui,sans-serif);color:var(--foreground,#162f47)}
+main{max-width:850px;margin:auto}
+nav{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:5px;margin-bottom:14px}
+button{font:inherit;font-size:13px;cursor:pointer;border:1px solid var(--border,#d8e0ea);border-radius:var(--radius,8px);background:none;color:inherit;padding:6px 9px}
+nav button{padding-inline:0}button:not(:disabled):hover,button:focus-visible,summary:focus-visible{outline:2px solid var(--ring,#516eaa);outline-offset:1px}
+nav [aria-current=step],#next{background:var(--foreground,#16406a);color:var(--background,#fff);border-color:transparent}
+h2{font-size:19px;line-height:1.5;margin:0 0 6px}
+p{margin:4px 0 10px}
+#lead{font-size:15px}
+#flow{display:grid;grid-template-columns:1fr auto 1fr auto 1fr;align-items:center;gap:8px;margin:14px 0 16px}
+#flow div{display:grid;gap:3px;background:var(--muted,#eff4fa);padding:16px;border-radius:var(--radius,9px)}
+#flow b{font-size:14px}
+#flow span,#flow i,footer span,#ref{font-size:13px;color:var(--muted-foreground,#485e76);font-style:normal}
+#flow i{font-size:18px}
+section{border-left:3px solid var(--chart-2,#13796b);padding-left:12px;margin:14px 0 12px}
+section p{margin:3px 0}
+details{padding:8px 0;border-top:1px solid var(--border,#d4deea)}
+summary{font-weight:600;cursor:pointer}
+details p{margin-top:7px}
+pre{padding:16px;background:var(--code-background,#f3f5f9);border-radius:var(--radius,9px);white-space:pre;overflow-x:auto;max-width:100%;font:12px/1.65 var(--font-mono,monospace)}
+code{font:13px var(--font-mono,monospace);overflow-wrap:anywhere}
+footer{border-top:1px solid var(--border,#d4deea);padding-top:12px;display:flex;align-items:center;gap:8px}
+footer span{flex:1}
+@media(max-width:590px){nav{grid-template-columns:repeat(3,minmax(0,1fr))}#flow{display:flex;flex-direction:column;gap:1px}#flow div{width:100%;display:flex;align-items:center;justify-content:space-between;padding:9px 12px}#flow i{transform:rotate(90deg);line-height:1}h2{font-size:17px}}
+</style>
+</head>
+<body>
+<main>
+<nav aria-label="选择学习主题"></nav>
+<article aria-live="polite">
+  <h2 id="title"></h2>
+  <p id="lead"></p>
+  <div id="flow"></div>
+  <p id="principle"></p>
+  <section><strong>实验观察</strong><p id="evidence"></p></section>
+  <details><summary>源码逐段讲解</summary><p id="explain"></p><code id="ref"></code><pre id="code"></pre>复现实验　<code id="command"></code></details>
+  <details><summary id="interview"></summary><p id="answer"></p></details>
+</article>
+<footer><span id="counter"></span><button id="next">下一讲 →</button></footer>
+</main>
+<script>
+const lessons=[
+  [
+    "审批恢复",
+    "换了 Worker，为什么还停在第 4 步？",
+    "审批只是在等人同意模型已经提出的动作。B 重新获得执行权，就能沿用第 4 步保存的提案。",
+    [
+      "A 提出修改",
+      "第 4 步 · epoch 1",
+      "系统保存并等待",
+      "R/4 · 释放租约",
+      "B 认领原任务",
+      "第 4 步 · epoch 2"
+    ],
+    "把一次运行想成一张工单。run ID 是工单号，epoch 是第几次交接，step 是已经向模型申请过几次决策。三者各记一件事。",
+    "先判断 run.pending。存在未完成调用时，服务端先核对审批并处理原调用。后面的循环才会增加 steps。若进程已经退出，普通 JavaScript Promise 无法保留这份进度。",
+    "A 在第 4 步等待。重复批准返回 409。B 继续后第 5 步验证，第 6 步给出答案。",
+    "handoff",
+    "src/runtime.ts",
+    87,
+    99,
+    "这个例子能否推广到发送邮件？",
+    "编辑的是可丢弃副本，重复执行后只发布一个有效结果。邮件可能已送达，恢复前需要下游去重或先核对发送状态。",
+    "  if (run.end) return run.end\n  if (run.pending) {\n    // The cloud executor discards its entire working copy unless its snapshot is committed.\n    const started = Date.now()\n    const recovered: Result = replayIsolated\n      ? await execute(run.pending.call)\n      : { status: 'interrupted', text: 'Outcome unknown. Read current state before proposing any new edit.' }\n    await complete(run.pending, recovered, Date.now() - started)\n  }\n  for (;;) {\n    if (stalled(run.turns, limits.stallLimit)) return stop('stalled', `No new evidence in ${limits.stallLimit} consecutive results.`)\n    if (run.steps >= limits.maxSteps) return stop('budget', `Reached the ${limits.maxSteps}-step limit.`)\n    run.steps++"
+  ],
+  [
+    "过期提交",
+    "A 上传成功，为什么最终读到 B 的文件？",
+    "S3 保存了哪些文件，和哪份文件已生效，是两件事。数据库中的指针决定当前版本。",
+    [
+      "A 执行超时",
+      "epoch 1 过期",
+      "B 认领并提交",
+      "epoch 2 生效",
+      "A 迟到上传",
+      "更新指针被拒"
+    ],
+    "租约规定执行权能保持多久。epoch 是每次认领都会增加的编号。两者一起检查，旧执行者才无法借用新执行者刚续好的租约。",
+    "owned 在同一个短事务中锁定任务并检查编号、状态和数据库时间。查不到匹配行就抛 LostLease。即使 A 已经完成上传，它也无权让这份结果生效。",
+    "故障实验让 A 过期，B 接管。A 的发布被拒。清理后仍可读到 version B。",
+    "zombie-worker",
+    "src/cloud/db.ts",
+    119,
+    126,
+    "为什么不一直拿着行锁等模型响应？",
+    "模型调用可能很慢。跨网络请求持有事务会占连接，还会阻塞需要同一行的取消操作。拆开执行与提交，就需要额外验证提交权。",
+    "export async function owned\u003cT>(db: Pool, job: Job, work: (tx: PoolClient) => Promise\u003cT>) {\n  return transaction(db, async tx => {\n    const locked = await tx.query(`SELECT 1 FROM tiny_runs WHERE id=$1 AND epoch=$2\n      AND status='running' AND lease_until>clock_timestamp() FOR UPDATE`, [job.id, job.epoch])\n    if (!locked.rowCount) throw new LostLease()\n    return work(tx)\n  })\n}"
+  ],
+  [
+    "循环保护",
+    "一直换工具参数，为什么仍会触发空转保护？",
+    "判断空转既要看动作是否重复，也要看结果是否带来了新信息。两种检查运行在不同位置。",
+    [
+      "第 1、2 次",
+      "新结果 A、B",
+      "第 3、4、5 次",
+      "旧结果 A、B、A",
+      "下一轮入口",
+      "stalled · 结束"
+    ],
+    "按默认设置，连续第 3 次同名同参提案在执行前被拦截。交替调用可能绕开这一层，但连续 3 次得到旧结果仍会停止。主任务默认最多做 12 次决策。这三个阈值可以在运行配置面板中调整。",
+    "seen 保存已见过的结果。看到新结果就把连续重复次数清零。不同的成功检查可以有相同的 true，所以还要比较路径和表达式。",
+    "五条断言覆盖连续同调用、交替空转、决策预算和两种真实文件编辑。三次不同修改可以继续，交替写回旧版本会被拦截。",
+    "loop",
+    "src/runtime.ts",
+    48,
+    65,
+    "为什么仍会误判？",
+    "三次有效编辑的文字回执可以完全相同。执行器现在比较文件路径和写入内容的摘要。给无效结果附加不同的时间戳仍会骗过简单的比较，所以还要保留步数上限。",
+    "export const defaultLimits = { maxSteps: 12, repeatLimit: 3, stallLimit: 3 }\n\nfunction stalled(turns: Turn[], limit: number) {\n  const seen = new Set\u003cstring>()\n  let count = 0\n  for (const { call, result } of turns) {\n    // Equal booleans can represent distinct regression checks.\n    const check = call.name === 'check_js' && result.status === 'ok'\n      ? [call.args.path, String(call.args.expression).trim()] : null\n    // The edit receipt is constant even when the resulting file changes.\n    const evidence = call.name === 'edit_file' && result.status === 'ok' && result.editDigest\n      ? JSON.stringify(['edit_file', call.args.path, result.editDigest])\n      : JSON.stringify([check, result.status, result.text.trim().replaceAll('\\r\\n', '\\n')])\n    count = seen.has(evidence) ? count + 1 : 0\n    seen.add(evidence)\n  }\n  return count >= limit\n}"
+  ],
+  [
+    "项目记忆",
+    "等待审批时，项目资料已经更新了怎么办？",
+    "普通更新只影响新任务。旧任务继续使用提出修改时的背景。若发生权限撤销，应停止受影响的任务并作废旧批准。",
+    [
+      "创建任务 R",
+      "提示 v1 · 无资料",
+      "更新知识库",
+      "提示 v2 · 已确认",
+      "新任务 S",
+      "提示 v2 · 有资料"
+    ],
+    "记忆用于给后续任务提供经验，检查点用于继续当前任务。比如新版资料增加了测试要求，不能悄悄改写旧任务中已经展示过的提案。",
+    "提交时把提示与命中片段放进 context，把项目便签复制到 Run。从同一个幂等键重试，只会拿回原任务。当前代码还没有自动处理权限撤销。",
+    "旧任务沿用 v1，检索结果仍为空。新任务采用 v2 并命中 sum。该实验验证输入冻结，未测试自动撤权。",
+    "retrieval",
+    "src/cloud/db.ts",
+    74,
+    89,
+    "召回资料是否代表模型已经学会？",
+    "不代表。先核对送往模型的文本，再比较有无记忆时的任务结果。默认离线脚本不根据资料作决定，不能用它评估记忆对模型的增益。",
+    "    const runtime = await readSettings(tx, true)\n    if (runtimeRevision !== undefined && runtime.revision !== runtimeRevision) {\n      throw new Conflict('运行配置已更新，请刷新后重新提交')\n    }\n    // Ranking (including embedding I/O) is outside the lock. Recheck the selected IDs,\n    // note and project prompt in the same statement snapshot that creates the Run.\n    const { rows } = await tx.query(`INSERT INTO tiny_runs(id,inbox_key,task,model,memory,context,session_id,parent_run_id,base_revision,single_step)\n      SELECT $1,$2,$3,$4,COALESCE((SELECT note FROM tiny_memory WHERE scope='project'),''),\n        $5::jsonb || jsonb_build_object(\n          'prompt',(SELECT jsonb_build_object('version',version,'text',text) FROM tiny_project_prompts ORDER BY version DESC LIMIT 1),\n          'docs',COALESCE((SELECT jsonb_agg(c.item ORDER BY c.ord)\n            FROM jsonb_array_elements($10::jsonb) WITH ORDINALITY c(item,ord)\n            JOIN tiny_knowledge_docs d ON d.id=(c.item->>'id')::int WHERE d.approved AND d.revoked_at IS NULL),'[]'::jsonb)),\n        $6,$7,$8,$9\n      ON CONFLICT(inbox_key) DO NOTHING RETURNING id,context`, [randomUUID(), key, task, model,\n        { ...context, runtime, base:current?.base ?? (mode === 'agent' ? {history:[],initialFiles:files ?? {}} : undefined) }, current?.id, current?.head, current?.revision, debug==='step',JSON.stringify(docs)])"
+  ],
+  [
+    "沙箱隔离",
+    "为什么能运行 JS，却还不能开放任意测试命令？",
+    "QuickJS 对同步 JS 限制宿主能力。单条 Shell 命令还需要独立系统隔离和审批。",
+    [
+      "Worker",
+      "校验工具授权",
+      "内置 MCP",
+      "启动受信服务",
+      "QuickJS",
+      "每次全新客体"
+    ],
+    "权限决定某次动作是否获准，MCP 负责进程间调用，QuickJS 限制客体可见的能力。子进程方便管理退出和超时，本身不能证明文件和网络都已隔离。",
+    "每次求值都创建新的 WASM 模块、运行时和上下文。设置堆、栈与中断检查，并且不提供宿主文件和网络接口。这些限制不等于整个进程的资源配额。",
+    "上一次的全局变量没有出现在下一次调用。Node 模块不可用，循环可被中断，栈和堆上限生效。",
+    "sandbox",
+    "src/check-server.ts",
+    6,
+    11,
+    "为什么 QuickJS 之外还准备了 Firecracker？",
+    "本机同步表达式使用 QuickJS。按次命令需要显式启用 Seatbelt 或 Linux KVM 后端。每次只带入练习副本，候选修改经过验证再发布。",
+    "async function evaluate(source: string, expression: string): Promise\u003cstring> {\n  const wasm = await newQuickJSWASMModule()\n  using runtime = wasm.newRuntime({ memoryLimitBytes: 8 * 1024 * 1024, maxStackSizeBytes: 256 * 1024 })\n  using context = runtime.newContext()\n  const deadline = performance.now() + 200\n  runtime.setInterruptHandler(() => performance.now() >= deadline)"
+  ],
+  [
+    "评测判分",
+    "得分 0.5，为什么控制台依然显示失败？",
+    "得分表示满足断言的比例。通过要求全部断言成立。文本得分和代码真的修好也需要分开验证。",
+    [
+      "生成输出",
+      "大写 JSON",
+      "检查格式",
+      "合法 JSON · 通过",
+      "检查小写键值",
+      "不匹配 · 失败"
+    ],
+    "示例要求合法 JSON 且包含小写键值。模型输出大写 JSON 时，满足了两项中的一项。每个评测格都有自己的 Trace，可以分开看生成与判分。",
+    "判分器逐条计算 pass，并把结果合并成分数。人工评分用独立的名称存储，不会改写自动断言和主任务终态。",
+    "两种模板与两种基线组合成四格，只有一格满足全部断言。部分通过的格子得分 0.5。",
+    "promptfoo",
+    "src/promptfoo.ts",
+    108,
+    115,
+    "如何证明 Agent 真修对了代码？",
+    "核对已发布的源码和实际执行结果，在独立环境跑模型没有见过的用例。还要检查被拒绝时没有写入，以及接管后没有多次发布。",
+    "  const results = checkList.parse(checks, { jitless: true }).map(check => ({\n    type: check.type,\n    pass: passes(check, output),\n    ...('value' in check ? { expected: check.value } : {}),\n  }))\n  const passed = results.filter(result => result.pass).length\n  return { pass: passed === results.length, score: results.length === 0 ? 1 : passed / results.length, results }\n}"
+  ]
+]
+const $=id=>document.getElementById(id)
+const nav=document.querySelector('nav')
+function show(index) {
+  const [name,title,lead,steps,principle,explain,evidence,experiment,file,start,end,question,answer,source]=lessons[index]
+  Array.from(nav.children).forEach((button,i)=>button.setAttribute('aria-current',i===index?'step':'false'))
+  const content={title,lead,principle,explain,evidence,answer,code:source,interview:'面试示范 · '+question,
+    ref:file+'　'+start+'–'+end+' 行',command:'npm run experiment -- '+experiment,
+    counter:'第 '+(index+1)+' / '+lessons.length+' 讲　·　v0.2',next:index===lessons.length-1?'回到首讲':'下一讲 →'}
+  for(const [id,text] of Object.entries(content))$(id).textContent=text
+  $('flow').replaceChildren()
+  for(let i=0;i<steps.length;i+=2) {
+    if(i){const arrow=document.createElement('i');arrow.textContent='→';arrow.setAttribute('aria-hidden','true');$('flow').append(arrow)}
+    const box=document.createElement('div'),heading=document.createElement('b'),value=document.createElement('span')
+    heading.textContent=steps[i];value.textContent=steps[i+1]
+    box.append(heading,value);$('flow').append(box)
+  }
+  document.querySelectorAll('details').forEach(d=>d.open=false)
+  $('next').onclick=()=>show((index+1)%lessons.length)
+}
+lessons.forEach(([name],index)=>{
+  const button=document.createElement('button')
+  button.textContent=name
+  button.onclick=()=>show(index)
+  nav.append(button)
+})
+show(0)
+</script>
+</body>
+</html>

@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tiny Agent · 运行拓扑与故障实验</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:930px;font:14px/1.55 var(--font-sans,system-ui,sans-serif);color:var(--foreground,#17233a)}
+main{padding:6px 0}
+header,nav,.wide,.heads{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px}
+header{justify-content:space-between;margin-bottom:14px}
+h1{font-size:16px;letter-spacing:-.35px;margin:0}
+p{margin:0}
+button{font:inherit;color:inherit;cursor:pointer;border:1px solid var(--border,#d6dce7);background:transparent;padding:6px 10px;font-size:13px;border-radius:7px}
+button[aria-pressed=true],button:hover{background:color-mix(in srgb,var(--chart-1,#4641b7) 11%,transparent);border-color:var(--chart-1,#4641b7)}
+:focus-visible{outline:2px solid var(--ring,#4641b7);outline-offset:2px}
+nav{gap:5px}
+.grid,.arrows{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.box{--tone:var(--chart-1,#4741bb);padding:12px 14px;border-radius:var(--radius,9px);border:1px solid color-mix(in srgb,var(--tone) 42%,transparent);background:color-mix(in srgb,var(--tone) 6%,transparent);min-width:0;overflow-wrap:anywhere}
+.box b{font-size:14px}
+.box p{font-size:12px;margin-top:3px}
+.wide{justify-content:space-between;padding:11px 15px}
+.wide p{margin:0}
+.box span,small{font-size:12px;color:var(--muted-foreground,#647087)}
+.box em{font:bold 11px/1.5 var(--font-mono,monospace);letter-spacing:.09em;color:var(--tone);font-style:normal}
+.pg{--tone:var(--chart-2,#087a65)}
+.redis{--tone:var(--chart-3,#a75a04)}
+.s3{--tone:var(--chart-4,#8651c7)}
+.env{--tone:var(--chart-5,#b33e54)}
+.arrows i,.channel{text-align:center;font-style:normal;font-size:11px;color:var(--muted-foreground,#5b6980);padding:4px 0}
+i:before,.channel:before{content:'↕';font-size:15px;margin-right:6px;vertical-align:middle}
+.layer{display:flex;align-items:baseline;gap:8px}
+.heads{justify-content:space-between;padding:13px 0 8px}
+.heads small{font-family:var(--font-mono,monospace)}
+#why{border-left:3px solid var(--chart-1,#4944bb);padding:6px 12px;font-size:13px;margin:2px 0}
+#why b{display:block;margin-bottom:4px}
+code{font:12px/1.6 var(--font-mono,monospace);overflow-wrap:anywhere}
+#why code{display:block;margin-top:6px;color:var(--muted-foreground,#5b6980)}
+.dim{opacity:.45}
+.hot{box-shadow:inset 0 0 0 1px var(--tone)}
+@media(max-width:540px){
+ body{font-size:12px} .box{padding:9px}.box b{font-size:12px}.box p,.box span,.box em{font-size:11px}
+ .grid,.arrows{gap:5px}.arrows i{font-size:10px}.arrows i:before{display:block;margin:0}
+ .wide{gap:3px 6px}.heads small{display:none}button{font-size:12px;padding:6px} nav{gap:4px}
+ .layer{gap:4px;flex-wrap:wrap}h1{font-size:15px}
+}
+</style>
+<main>
+<header><h1>Tiny Agent　/　运行拓扑</h1><nav id="mode" aria-label="部署方式"><button>多进程 · Cloud</button><button>单机 · Lab</button></nav></header>
+<section aria-label="架构图">
+<div class="box wide" id="client"><b>Web Console</b><p>任务与审批　·　提示与知识　·　Tiny Langfuse　·　Tiny Promptfoo</p></div>
+<div class="channel">HTTP 提交与查询　/　SSE 推送与补读</div>
+<div class="box wide" id="control"><div class="layer"><em>01</em><b>Control</b><span>控制面</span></div><p>幂等接收　·　冻结上下文　·　评测与评分　·　清理旧对象</p></div>
+<div class="arrows"><i>状态与事件</i><i>唤醒与增量</i><i>读取与清理</i></div>
+<div class="grid">
+<div id="db" class="box pg"><b>PostgreSQL</b><p>会话、任务、租约、审批、指针</p><p>Prompt、资料、Trace、分数</p></div>
+<div id="bus" class="box redis"><b>Redis</b><p>Pub/Sub 与限长 Stream</p><p>断开后回到数据库轮询</p></div>
+<div id="obj" class="box s3"><b>S3 · SeaweedFS</b><p>每次写入新的 gzip 快照</p><p>保存循环状态和源码副本</p></div>
+</div>
+<div class="arrows"><i>认领与续租</i><i>临时通知</i><i>读写检查点</i></div>
+<div class="box wide" id="worker"><div class="layer"><em>02</em><b id="count">Worker × 2</b><span>执行面</span></div><p>Harness　·　决策循环　·　Skills　·　上下文压缩　·　权限检查</p></div>
+<div class="arrows"><i>决策 / 用量</i><i>进程间通信</i><i>提交复核</i></div>
+<div class="grid">
+<div id="model" class="box"><b>模型网关</b><p>离线脚本 · 本机模型</p><p>能力筛选 · 主备切换</p></div>
+<div id="env" class="box env"><b>envd 守护进程</b><p>按认领绑定 · 用后释放</p><p>MCP stdio → QuickJS</p></div>
+<div id="review" class="box pg"><b>只读子 Agent</b><p>独立的上下文和预算</p><p>两条 JS 断言 → checks 分</p></div>
+</div>
+</section>
+<div class="heads"><nav id="cases" aria-label="实验场景"><button>审批交接</button><button>租约过期</button><button>对象故障</button><button>评测回溯</button></nav><small id="start">npm run cloud</small></div>
+<p><a href="execution.html">打断、撤销与模型切换的分步演示 →</a></p>
+<div id="why" aria-live="polite"><b></b><p></p><code></code></div>
+</main>
+<script>
+const $=id=>document.getElementById(id)
+const lessons=[
+ ['control db worker env','为什么审批时可以关闭 Worker？','第 4 步先保存编辑意图，再进入 waiting 并释放租约。批准后重新排队，接手的 Worker 读取快照，核对调用编号和替换内容。第 6 步结束。','handoff'],
+ ['worker db obj','旧 Worker 醒来后还能覆盖结果吗？','A 的租约过期，B 认领后把 epoch 从 1 增到 2。A 即便上传成功，也无法用旧 epoch 切换数据库指针。之后由 Control 清理孤立对象。','zombie-worker'],
+ ['db obj worker','如果写到一半断了呢？','对象上传完成后才允许更新数据库指针。写入失败时，旧快照仍能读取。若已经取消任务，执行者也失去了提交权限。','object-failure'],
+ ['client control db','为什么格式正确只得了 0.5 分？','示例要求合法 JSON，且键名和值都保持小写。大写转换只通过前一项。点击矩阵中的这一格，查看生成和断言，再添加人工评分。评测由 Control 执行。','promptfoo']
+]
+function choose(group,fn){
+ const buttons=[...$(group).children]
+ buttons.forEach((button,index)=>button.onclick=()=>{
+  buttons.forEach(b=>b.setAttribute('aria-pressed',String(b===button)))
+  fn(index)
+ })
+ buttons[0].click()
+}
+choose('mode',lab=>{
+ $('db').firstChild.textContent=lab?'PGlite · 内嵌 PG':'PostgreSQL'
+ $('bus').firstChild.textContent=lab?'进程内事件':'Redis'
+ $('bus').children[1].textContent=lab?'EventEmitter 唤醒':'Pub/Sub 与限长 Stream'
+ $('bus').children[2].textContent=lab?'定时扫描作为兜底':'断开后回到数据库轮询'
+ $('obj').firstChild.textContent=lab?'本地文件':'S3 · SeaweedFS'
+ $('count').textContent=lab?'同进程 Worker':'Worker × 2'
+ $('start').textContent=lab?'npm run lab':'npm run cloud'
+})
+choose('cases',index=>{
+ const [keys,title,detail,cmd]=lessons[index]
+ document.querySelectorAll('.box').forEach(el=>{
+  const hot=keys.split(' ').includes(el.id)
+  el.classList.toggle('hot',hot)
+  el.classList.toggle('dim',index===3 && !hot)
+ })
+ const [b,p,code]=$('why').children
+ b.textContent=title
+ p.textContent=detail
+ code.textContent='npm run experiment -- '+cmd
+})
+</script>
+</html>

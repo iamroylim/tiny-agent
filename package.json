@@ -1,0 +1,51 @@
+{
+  "name": "tiny-agent-lab",
+  "version": "0.2.0",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/iamroylim/tiny-agent.git"
+  },
+  "type": "module",
+  "description": "A small, inspectable coding agent with a resumable loop and sandboxed JS checks.",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node src/cli.ts",
+    "demo": "node src/cli.ts demo",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "eval": "node --test eval/*.test.ts",
+    "check": "npm run typecheck && node --check web/runs.js && node --check web/studio.js && node --check web/personal.js && node --check web/guide.js && node --check web/workbench.js && node --check web/context-view.js && node --check web/debugger.js && node --check web/debug-data.js && node --check web/debug-scene.js && node --check web/flow.js && node --check web/data-view.js && node --check web/runtime.js && node --check web/trace.js && node --check web/inspect.js && node --check web/team.js && node --check web/memory.js && npm test && npm run eval",
+    "lab": "node src/cloud/main.ts lab",
+    "agent:check": "node scripts/agent-check.ts",
+    "control": "node src/cloud/main.ts control",
+    "worker": "node src/cloud/main.ts worker",
+    "cloud:check": "node scripts/cloud-check.ts",
+    "cloud": "node scripts/compose.ts",
+    "experiment": "node scripts/experiment.ts",
+    "promptfoo": "node scripts/promptfoo.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "3.1197.0",
+    "@electric-sql/pglite": "0.6.4",
+    "@electric-sql/pglite-socket": "0.3.5",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "ali-oss": "6.23.0",
+    "gpt-tokenizer": "4.1.2",
+    "ioredis": "6.2.0",
+    "pg": "8.23.1",
+    "quickjs-emscripten": "0.32.0",
+    "three": "0.180.0",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/ali-oss": "6.23.5",
+    "@types/node": "24.19.5",
+    "@types/pg": "8.23.1",
+    "typescript": "5.9.3"
+  }
+}

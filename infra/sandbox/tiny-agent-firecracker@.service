@@ -1,0 +1,25 @@
+[Unit]
+Description=Tiny Agent Firecracker instance %i
+ConditionPathExists=/dev/kvm
+
+[Service]
+Type=exec
+ExecStartPre=/usr/local/libexec/tiny-agent-firecracker-instance prepare %i
+ExecStart=/usr/local/libexec/tiny-agent-firecracker-instance launch %i
+ExecStartPost=/usr/local/libexec/tiny-agent-firecracker-instance ready %i
+ExecStopPost=/usr/local/libexec/tiny-agent-firecracker-instance clean %i
+TimeoutStartSec=8s
+TimeoutStopSec=3s
+RuntimeMaxSec=25s
+Restart=no
+KillMode=control-group
+UMask=0007
+PrivateNetwork=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
+TasksMax=32
+CPUQuota=150%
+MemoryMax=384M
+MemorySwapMax=0
+LimitCORE=0
+StandardOutput=null

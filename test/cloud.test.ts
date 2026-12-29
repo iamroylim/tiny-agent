@@ -1,0 +1,700 @@
+import { test, before, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { createServer, type Server } from 'node:http'
+import { once } from 'node:events'
+import { setTimeout as wait } from 'node:timers/promises'
+import { startRun } from '../src/runtime.ts'
+import { fixture } from '../src/model.ts'
+import { action, claim, interrupt, LostLease, release, renew, submit } from '../src/cloud/db.ts'
+import { collect, publish, readSnapshot } from '../src/cloud/objects.ts'
+import { addDoc, addPrompt, approveDoc } from '../src/cloud/knowledge.ts'
+import { lab } from '../src/cloud/lab.ts'
+import { control } from '../src/cloud/control.ts'
+import { sandbox } from '../src/cloud/sandbox.ts'
+import { traceDetail } from '../src/cloud/trace.ts'
+import { readSettings, saveSettings } from '../src/cloud/settings.ts'
+import { evaluate } from '../src/cloud/evals.ts'
+import { worker, processJob } from '../src/cloud/worker.ts'
+
+let s: Awaited<ReturnType<typeof lab>>
+let dir: string
+before(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'tiny-db-'))
+  s = await lab(dir)
+})
+after(async () => {
+  await s?.close()
+  await rm(dir, { recursive: true, force: true })
+})
+
+test('zombie-worker · B 接管后，A 即使上传对象也无法切换指针', async () => {
+  const { db, objects } = s
+  const id = await submit(db, randomUUID(), 'fix', 'offline')
+  const a = (await claim(db, 'A', 15000))!
+  await renew(db, a, 15000)
+  assert.equal(await claim(db, 'B', 15000), undefined)
+  const run = { ...startRun(a.task, a.model), id, steps: 1 }
+  await publish(db, objects, a, { run, source: fixture })
+  await db.query("UPDATE tiny_runs SET lease_until=now()-interval '1 second' WHERE id=$1", [id])
+  await assert.rejects(renew(db, a, 15000), LostLease)
+  const b = (await claim(db, 'B', 15000))!
+  assert.equal(b.epoch, 2)
+  const checkpoint = await readSnapshot(objects, b.snapshot!)
+  assert.equal(checkpoint.run.steps, 1)
+  checkpoint.source = 'version B'
+  await publish(db, objects, b, checkpoint)
+  await assert.rejects(publish(db, objects, a, { run, source: 'late A' }), LostLease)
+  const row = (await db.query('SELECT snapshot FROM tiny_runs WHERE id=$1', [id])).rows[0]
+  assert.equal((await readSnapshot(objects, row.snapshot)).source, 'version B')
+  console.log('A / epoch 1 → B / epoch 2 → A 提交被拒 → 当前内容 version B')
+  await release(db, b, 'done', 'ok')
+  await db.query("UPDATE tiny_objects SET created_at=now()-interval '2 hours' WHERE run_id=$1", [id])
+  assert.equal(await collect(db, objects), 2)
+  assert.equal((await readSnapshot(objects, row.snapshot)).source, 'version B')
+})
+
+test('object-failure · PUT 失败不前移指针，取消后当前 Worker 也无法提交', async () => {
+  const { db, objects } = s
+  const id = await submit(db, randomUUID(), 'fix', 'offline')
+  const job = (await claim(db, 'only', 15000))!
+  const value = { run: { ...startRun(job.task, job.model), id }, source: fixture }
+  await publish(db, objects, job, value)
+  let attempts = 0
+  const flaky = { ...objects, get: async (key: string) => {
+    if (++attempts === 1) throw new Error('interrupted')
+    return objects.get(key)
+  } }
+  assert.deepEqual(await readSnapshot(flaky, job.snapshot!), value)
+  assert.equal(attempts, 2)
+  const broken = { ...objects, put: async () => { throw new Error('unavailable') } }
+  await assert.rejects(publish(db, broken, job, value), /unavailable/)
+  assert.equal((await db.query('SELECT snapshot FROM tiny_runs WHERE id=$1', [id])).rows[0].snapshot, job.snapshot)
+  await action(db, id)
+  await assert.rejects(release(db, job, 'done', 'late'), LostLease)
+  console.log('对象上传失败 → 旧指针有效 → 用户取消 → 迟到的完成状态被拒')
+})
+
+test('handoff · 幂等提交、无 Redis、跨 Worker 审批、SSE 补读和便签版本控制', async t => {
+  const server = control(s, 'offline').listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const addr = server.address()
+  assert.ok(addr && typeof addr === 'object')
+  let stop = worker(s, 'A')
+  t.after(async () => { server.close(); server.closeAllConnections(); await stop() })
+  const key = randomUUID()
+  const url = 'http://127.0.0.1:' + addr.port
+  const post = (path: string, body: object) => fetch(url + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
+    body: JSON.stringify(body),
+  })
+  assert.equal((await post('/memory', { revision: 0, note: 'test note' })).status, 200)
+  assert.equal((await post('/memory', { revision: 0, note: 'stale' })).status, 409)
+  const requests = await Promise.all([1, 2].map(async () => (await post('/runs', { task: 'fix' })).json()))
+  const { id } = requests[0]
+  assert.ok(id && requests[1].id === id)
+  assert.equal((await post('/runs', { task: 'other' })).status, 409)
+  const path = '/runs/' + id
+  async function until(status: string) {
+    for (let i = 0; i < 100; i++) {
+      const run = await (await fetch(url + path)).json()
+      if (run.status === status) return run
+      assert.notEqual(run.status, 'failed', JSON.stringify(run.events))
+      await wait(100)
+    }
+    assert.fail('Timed out waiting for ' + status)
+  }
+  const first = await until('waiting')
+  assert.equal(first.steps, 4)
+  assert.equal(first.source, fixture)
+  assert.equal(first.approval.before, 'a - b')
+  await stop()
+  const checkpoint = (await s.db.query('SELECT snapshot FROM tiny_runs WHERE id=$1', [id])).rows[0].snapshot
+  assert.equal((await readSnapshot(s.objects, checkpoint)).run.memory, 'test note')
+  assert.equal((await post(path + '/approve', { id: 'old', allow: true })).status, 409)
+  const decision = { id: first.approval.id, allow: true }
+  assert.equal((await post(path + '/approve', decision)).status, 200)
+  assert.equal((await post(path + '/approve', decision)).status, 409)
+  stop = worker(s, 'B')
+  const done = await until('done')
+  assert.equal(done.steps, 6)
+  assert.equal(done.epoch, 2)
+  assert.equal(done.usage.length, 6)
+  assert.equal(done.source, fixture.replace('a - b', 'a + b'))
+  assert.ok(done.events.some((e: { kind: string }) => e.kind === 'review'))
+  await stop()
+  const trace = await (await fetch(url + '/traces/' + id)).json()
+  const kinds = trace.spans.map((v: {kind:string}) => v.kind)
+  assert.equal(kinds.filter((k: string) => k === 'generation').length, 6)
+  assert.equal(kinds.filter((k: string) => k === 'tool').length, 5)
+  assert.equal(kinds.filter((k: string) => k === 'agent').length, 2)
+  const ids = trace.spans.filter((s: {kind:string}) => s.kind === 'agent')
+    .map(({input}: {input:{sandboxId:string,closedAt:string}}) => {
+      assert.ok(input.sandboxId && input.closedAt)
+      return input.sandboxId
+    })
+  assert.notEqual(ids[0], ids[1])
+  const tools = trace.spans.filter((s: {kind:string}) => s.kind === 'tool')
+  assert.deepEqual(tools.map((s: {input:{sandboxId?:string}}) => s.input.sandboxId),
+    [undefined, ids[0], ids[0], ids[1], ids[1]])
+  assert.ok(kinds.includes('approval') && kinds.includes('review') && kinds.includes('retrieval'))
+  assert.equal(trace.scores[0].value, 1)
+  const last = done.events.at(-1).seq
+  const sse = await fetch(url + path + '/events', { headers: { 'Last-Event-ID': String(last - 1) }, signal: AbortSignal.timeout(3000) })
+  const reader = sse.body!.getReader()
+  let stream = ''
+  while (!stream.includes('data:')) stream += new TextDecoder().decode((await reader.read()).value)
+  await reader.cancel()
+  assert.match(stream, new RegExp('id: ' + last + '\\n'))
+  assert.doesNotMatch(stream, /"kind":"queued"/)
+  console.log('A 第 4 步等待 → 关闭 A → 单次批准 → B 第 6 步完成 → SSE 按序号补读')
+})
+
+test('promptfoo · 配置、每格 Trace、自动断言、人工评分和重读', async t => {
+  const server = control(s, 'offline').listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { server.close(); server.closeAllConnections() })
+  const addr = server.address()
+  assert.ok(addr && typeof addr !== 'string')
+  const url = 'http://127.0.0.1:' + addr.port
+  async function api(path: string, body?: object, expected = 200) {
+    const res = await fetch(url + path, !body ? {} : {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body),
+    })
+    assert.equal(res.status, expected, path)
+    return res.json()
+  }
+  const index = await (await fetch(url)).text()
+  for (const asset of ['/runs.js', '/studio.js', '/studio.css', '/topology', '/execution.html']) {
+    assert.ok(index.includes(asset))
+    assert.equal((await fetch(url + asset)).status, 200)
+  }
+  assert.equal((await fetch(url + '/trace.js')).status, 200)
+  assert.equal((await fetch(url + '/traces', {headers:{Origin:'https://other.example'}})).status, 403)
+  const { sample } = await api('/batches')
+  await api('/batches', { config: 'bad' }, 400)
+  await api('/batches', { config: sample.replace('offline:echo', 'local') }, 400)
+  const { id } = await api('/batches', { config: sample })
+  const { config, cells } = await api('/batches/' + id)
+  assert.equal(config, sample)
+  assert.deepEqual(cells.map((c: { grade: { score:number } }) => c.grade.score).sort(), [0,0,0.5,1])
+  assert.equal((await api('/batches')).batches[0].passed, 1)
+  const cell = cells.find((c: { grade: { score:number } }) => c.grade.score === 0.5)
+  const path = '/traces/' + cell.id
+  const trace = await api(path)
+  assert.equal(trace.batch, id)
+  assert.equal(trace.status, 'failed')
+  assert.deepEqual(trace.spans.map((v: {kind:string})=>v.kind).sort(), ['evaluator','generation'])
+  assert.equal(trace.scores[0].value, 0.5)
+  assert.equal(trace.spans.find((v: {kind:string}) => v.kind === 'generation').output, '{"TEXT":"HELLO"}')
+  await api(path + '/score', {value:1.1, comment:''}, 400)
+  await api(path + '/score', {value:0.25, comment:'部分正确'})
+  await api(path + '/score', {value:0, comment:'键名错误'})
+  assert.deepEqual((await api(path)).scores[1], {name:'human', value:0, comment:'键名错误'})
+  const row = (await api('/traces')).find((t: {id:string}) => t.id === cell.id)
+  assert.equal(row.tokens, null)
+  assert.deepEqual(row.scores, {assertions:0.5, human:0})
+  console.log('2 个提示 × 2 个提供商 → 1 格全通过，另有 1 格只通过 JSON 格式检查')
+})
+
+test('retrieval · 只在提交时冻结已确认资料和提示版本', async () => {
+  const { db } = s
+  const docId = await addDoc(db, 'sum', '注意相消')
+  const key = randomUUID()
+  const id = await submit(db, key, 'sum', 'offline')
+  const old = (await db.query('SELECT context FROM tiny_runs WHERE id=$1', [id])).rows[0].context
+  assert.deepEqual(old.docs, [])
+  await approveDoc(db, docId)
+  await addPrompt(db, '请复核')
+  assert.equal(await submit(db, key, 'sum', 'offline'), id)
+  const second = await submit(db, randomUUID(), 'sum', 'offline')
+  const job = (await claim(db, 'lab', 15000))!
+  assert.deepEqual(job.context, old)
+  await action(db, id)
+  const next = (await claim(db, 'lab', 15000))!
+  assert.equal(next.id, second)
+  assert.equal(next.context.docs?.[0].id, docId)
+  assert.equal(next.context.prompt?.version, old.prompt.version + 1)
+  await action(db, second)
+  console.log('旧任务沿用 v1 且无资料，新任务采用 v2 并命中 sum')
+})
+
+test('stream · 只转发即时文字，快照保留完整答案，Trace 记录模型用量', async t => {
+  async function serve(server: Server) {
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(() => { server.close(); server.closeAllConnections() })
+    const addr = server.address()
+    assert.ok(addr && typeof addr === 'object')
+    return 'http://127.0.0.1:' + addr.port
+  }
+  const old = process.env.OLLAMA_BASE_URL
+  t.after(() => {
+    if (old === undefined) delete process.env.OLLAMA_BASE_URL
+    else process.env.OLLAMA_BASE_URL = old
+  })
+  process.env.OLLAMA_BASE_URL = await serve(createServer((req, res) => {
+    req.resume()
+    res.write('{"message":{"content":"我看到了"},"done":false}\n')
+    res.end('{"message":{"content":"加法"},"done":true,"prompt_eval_count":23,"eval_count":5}\n')
+  }))
+  const url = await serve(control(s, 'stub'))
+  const id = await submit(s.db, randomUUID(), 'read', 'stub')
+  const job = (await claim(s.db, 'lab', 15000))!
+  const res = await fetch(url + '/runs/' + id + '/events', {signal:AbortSignal.timeout(5000)})
+  const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader()
+  await processJob(s, job)
+  let chunks = ''
+  while (!chunks.includes('"chunk":"加法"')) {
+    const part = await reader.read()
+    assert.ok(!part.done)
+    chunks += part.value
+  }
+  await reader.cancel()
+  assert.equal(chunks.match(/event: delta/g)?.length, 2)
+  const run = await (await fetch(url + '/runs/' + id)).json()
+  assert.equal(run.answer, '我看到了加法')
+  assert.ok(!run.events.some((e: { kind:string }) => e.kind === 'delta'))
+  const trace = await (await fetch(url + '/traces/' + id)).json()
+  assert.equal(trace.spans.find((v: {kind:string})=>v.kind==='generation').tokens, 28)
+  console.log('模拟 Ollama → 2 个 SSE 增量帧 → 1 个最终答案 → 28 个 Token')
+})
+
+test('sandbox-id · 同一认领只允许一个绑定，旧关闭回执不影响接管者', async t => {
+  const { db, objects } = s
+  const id = await submit(db, randomUUID(), 'read', 'offline')
+  const a = (await claim(db, 'A', 15_000))!
+  const call = { name:'read_file', args:{path:'sum.js'} }
+  const callId = id + '/1'
+  const run = { ...startRun(a.task, a.model), id, steps:1, pending:{ id:callId, call } }
+  await publish(db, objects, a, { run, source:fixture })
+  const input = { runId:id, epoch:1, callId, source:fixture, call, approved:false }
+  const first = sandbox(db, a)
+  const other = sandbox(db, a)
+  t.after(async () => { await Promise.all([first.close(), other.close()]) })
+  await assert.rejects(first.execute({...input, runId:randomUUID()}), /mismatch/)
+  await assert.rejects(first.execute({...input, callId:id+'/2'}), /mismatch/)
+  const state = async () => (await db.query('SELECT sandbox_id,sandbox_closed_at FROM tiny_attempts WHERE run_id=$1 ORDER BY epoch',[id])).rows
+  assert.equal((await state())[0].sandbox_id, null)
+  assert.equal((await first.execute(input)).result.text, fixture)
+  await assert.rejects(other.execute(input), /binding mismatch/)
+  await db.query("UPDATE tiny_runs SET lease_until=now()-interval '1 second' WHERE id=$1", [id])
+  const b = (await claim(db,'B',15_000))!
+  const abort = new AbortController()
+  const second = sandbox(db,b,abort.signal)
+  t.after(() => second.close())
+  await assert.rejects(first.execute(input), LostLease)
+  await assert.rejects(second.execute(input), /mismatch/)
+  const next = { ...input, epoch:b.epoch }
+  assert.equal((await second.execute(next)).result.text, fixture)
+  await Promise.all([first.close(), first.close()])
+  await assert.rejects(first.execute(input), /closed/)
+  const rows = await state()
+  assert.ok(rows[0].sandbox_closed_at)
+  assert.equal(rows[1].sandbox_closed_at, null)
+  assert.deepEqual(rows.map(r=>r.sandbox_id), [first.id, second.id])
+  assert.notEqual(first.id,second.id)
+  abort.abort()
+  await assert.rejects(second.execute(next), /abort/i)
+  await second.close()
+  assert.ok((await state())[1].sandbox_closed_at)
+  await action(db,id)
+  console.log('A 绑定 → 错误 ID 被拒 → B 接管并重建 → 迟到的 A 只能关闭自己的沙箱 → B 取消回收')
+})
+
+test('routing · 冻结候选，先登记再请求，两个 HTTP 请求只消耗一个决策步', async t => {
+  const keys = ['TINY_ROUTES','OLLAMA_BASE_URL','OPENAI_BASE_URL']
+  const previous = keys.map(k=>process.env[k])
+  t.after(() => keys.forEach((k,i)=>{
+    if (previous[i] === undefined) delete process.env[k]
+    else process.env[k] = previous[i]
+  }))
+  const seen: string[] = []
+  const states: string[] = []
+  const server = createServer(async (req,res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const body = JSON.parse(Buffer.concat(chunks).toString())
+    seen.push(body.model)
+    const { rows } = await s.db.query('SELECT routes FROM tiny_dispatches WHERE run_id=$1', [id])
+    states.push(rows[0].routes.at(-1).outcome)
+    if (req.url === '/api/chat') return res.writeHead(503).end()
+    res.end(JSON.stringify({ choices:[{message:{content:'完成'}}], usage:{prompt_tokens:12} }))
+  }).listen(0, '127.0.0.1')
+  await once(server,'listening')
+  t.after(() => { server.close(); server.closeAllConnections() })
+  const addr = server.address()
+  assert.ok(addr && typeof addr === 'object')
+  process.env.OPENAI_BASE_URL = process.env.OLLAMA_BASE_URL = 'http://127.0.0.1:'+addr.port
+  process.env.TINY_ROUTES = JSON.stringify({code:[{model:'text',tools:false},{model:'primary',tools:true},{model:'openai:backup',tools:true}]})
+  const key = randomUUID()
+  const id = await submit(s.db, key, 'read', 'route:code')
+  delete process.env.TINY_ROUTES
+  assert.equal(await submit(s.db, key, 'read','route:code'), id)
+  await assert.rejects(submit(s.db, randomUUID(), 'read', 'route:code'), /Invalid local model route/)
+  process.env.TINY_ROUTES = JSON.stringify({code:[{model:'unsuitable',tools:false}]})
+  assert.equal(await submit(s.db, key, 'read','route:code'), id)
+  const job = (await claim(s.db, 'B', 15_000))!
+  await processJob(s, job)
+  assert.deepEqual(seen,['primary','backup'])
+  assert.deepEqual(states,['started','started'])
+  const { rows } = await s.db.query('SELECT * FROM tiny_dispatches WHERE run_id=$1', [id])
+  assert.equal(rows.length,1)
+  assert.equal(rows[0].step,1)
+  assert.deepEqual(rows[0].routes.map((r:{http:number})=>r.http),[503,200])
+  assert.equal(rows[0].input_tokens,12)
+  assert.equal(rows[0].output_tokens,null)
+  const trace = await traceDetail(s.db,id)
+  assert.equal(trace?.status,'done')
+  const span = trace?.spans.find((v:{kind:string})=>v.kind==='generation')
+  assert.equal(span?.name,'openai:backup')
+  assert.equal(span?.tokens,null)
+  assert.equal(trace?.spans.find((v:{kind:string})=>v.kind==='agent')?.input.sandboxId,null)
+  await assert.rejects(submit(s.db, randomUUID(),'read','route:code'), /Invalid local model route/)
+  assert.equal(await claim(s.db, 'C', 15_000), undefined)
+  assert.equal(seen.length,2)
+  console.log('跳过纯文本模型 → Ollama 503 → 兼容端点 200 → 1 步、2 次尝试，缺失用量为未知')
+})
+
+test('routing · 评测矩阵按路由分行，实际模型与各次尝试进入 Trace', async t => {
+  const keys = ['OPENAI_BASE_URL','TINY_ROUTES']
+  const original = keys.map(k=>process.env[k])
+  t.after(() => keys.forEach((k,i)=>{
+    if (original[i] === undefined) delete process.env[k]
+    else process.env[k] = original[i]
+  }))
+  const server = createServer(async (req,res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const {model,messages} = JSON.parse(Buffer.concat(chunks).toString())
+    if (messages[0].content === 'B' && model === 'first') return res.writeHead(429).end()
+    res.end(JSON.stringify({choices:[{message:{content:'ok'}}]}))
+  }).listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(() => { server.close(); server.closeAllConnections() })
+  const addr = server.address()
+  assert.ok(addr && typeof addr === 'object')
+  process.env.OPENAI_BASE_URL = 'http://127.0.0.1:'+addr.port
+  process.env.TINY_ROUTES = JSON.stringify({test:['openai:first','openai:second'].map(model=>({model,tools:false}))})
+  const batch = await evaluate(s.db, `prompts:
+  - {label: A, text: A}
+  - {label: B, text: B}
+providers: [local]
+tests:
+  - description: local
+    vars: {}
+    assert: [{type: equals, value: ok}]`, 'route:test')
+  const {rows} = await s.db.query(`SELECT c.provider,s.name,s.input FROM tiny_cells c
+    JOIN tiny_spans s ON c.id=s.trace_id WHERE c.batch=$1 AND s.kind='generation' ORDER BY c.label`,[batch])
+  assert.deepEqual(rows.map(r=>r.provider), ['route:test','route:test'])
+  assert.deepEqual(rows.map(r=>r.name), ['openai:first','openai:second'])
+  assert.deepEqual(rows.map(r=>r.input.routes.length), [1,2])
+})
+
+test('routing · 取消和关闭 Worker 会中断模型，停机后可接管，取消后不能接管', {timeout:10_000}, async t => {
+  const previous = process.env.OLLAMA_BASE_URL
+  const server = createServer((req,res) => { req.resume(); res.writeHead(200).flushHeaders() })
+    .listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(() => {
+    if (previous === undefined) delete process.env.OLLAMA_BASE_URL
+    else process.env.OLLAMA_BASE_URL = previous
+    server.close()
+    server.closeAllConnections()
+  })
+  const addr = server.address()
+  assert.ok(addr && typeof addr === 'object')
+  process.env.OLLAMA_BASE_URL = 'http://127.0.0.1:'+addr.port
+  for (const cancel of [false,true]) {
+    const id = await submit(s.db,randomUUID(),'read','stall')
+    const request = once(server,'request')
+    const stop = worker(s,'A',60_000)
+    t.after(stop)
+    const [,response] = await request
+    const closed = once(response,'close', { signal:AbortSignal.timeout(2500) })
+    if (cancel) {
+      await action(s.db,id)
+      s.bus.emit(id,'cancel')
+      await closed
+    }
+    await stop()
+    if (!cancel) await closed
+    const {rows:[row]} = await s.db.query('SELECT status,steps FROM tiny_runs WHERE id=$1',[id])
+    assert.equal(row.status,cancel?'cancelled':'running')
+    assert.equal(row.steps,1)
+    if (!cancel) {
+      await s.db.query("UPDATE tiny_runs SET lease_until=now()-interval '1 second' WHERE id=$1",[id])
+      const b = (await claim(s.db,'B',15000))!
+      assert.equal(b.epoch,2)
+      assert.equal(b.steps,1)
+      await action(s.db,id)
+    } else assert.equal(await claim(s.db,'B',15000),undefined)
+  }
+})
+
+test('conversation · 打断、继续、批准、继承与撤销，历史证据不变', async t => {
+  const server = control(s,'offline').listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(()=>{server.close();server.closeAllConnections()})
+  const addr = server.address()
+  assert.ok(addr && typeof addr==='object')
+  const url = 'http://127.0.0.1:'+addr.port+'/runs'
+  const session = randomUUID()
+  async function post(path:string, data:object, status=200, key=randomUUID()) {
+    const res = await fetch(url+path,{ method:'POST', headers:{'Content-Type':'application/json','Idempotency-Key':key},
+      body:JSON.stringify(data) })
+    assert.equal(res.status,status,path)
+    return res.json()
+  }
+  const get = async (id:string) => (await fetch(url+'/'+id)).json()
+  const key = randomUUID()
+  const submitRound = (revision:number,expected=201,k=randomUUID(),permission='ask') =>
+    post('',{ task:'fix',session:{id:session,revision},permission },expected,k)
+  const {id} = await submitRound(0,201,key)
+  await post('/'+id+'/pause',{epoch:0})
+  assert.equal(await claim(s.db,'A',15000),undefined)
+  await post('/'+id+'/resume',{epoch:0})
+  const a = (await claim(s.db,'A',15000))!
+  await assert.rejects(processJob(s,a),e=>e?.constructor.name==='Waiting')
+  const proposal = (await get(id)).approval
+  assert.equal(proposal.id,id+'/4')
+  await post('/'+id+'/pause',{epoch:1})
+  assert.equal((await get(id)).status,'paused')
+  await post('/'+id+'/approve',{id:proposal.id,allow:true},409)
+  await submitRound(0,409)
+  await post('/'+id+'/resume',{epoch:1})
+  assert.equal((await get(id)).status,'waiting')
+  await post('/'+id+'/approve',{id:proposal.id,allow:true})
+  const b = (await claim(s.db,'B',15000))!
+  await post('/'+id+'/pause',{epoch:1},409)
+  await processJob(s,b)
+  const timeline = await traceDetail(s.db, id)
+  const waits: {kind:string,status:string,start:number,ms:number}[] = timeline!.spans.filter((span:{kind:string}) => ['pause','approval'].includes(span.kind))
+  assert.deepEqual(waits.map(span => span.kind), ['pause','approval','pause','approval'])
+  assert.ok(waits.every(span => span.status === 'closed'))
+  assert.ok(waits.every((span,i) => i === 0 || span.start >= waits[i-1].start + waits[i-1].ms))
+  const one = (await get(id)).session
+  assert.equal(one.revision,1)
+  assert.match(one.source,/a \+ b/)
+  assert.equal((await submitRound(0,201,key)).id,id)
+  await submitRound(0,409)
+  const {id:second} = await submitRound(1)
+  await post('/'+id+'/undo',{revision:1},409)
+  assert.equal((await get(second)).source,one.source)
+  const c = (await claim(s.db,'C',15000))!
+  assert.equal(c.steps,0)
+  assert.equal(c.approval,null)
+  assert.equal(c.context.base?.history[0].id,id)
+  await processJob(s,c)
+  const two = await get(second)
+  assert.equal(two.session.history.length,2)
+  assert.equal(two.answer,'Verified existing sum.')
+  await post('/'+second+'/undo',{revision:2})
+  await post('/'+second+'/undo',{revision:2},409)
+  assert.equal((await get(second)).session.head,id)
+  await post('/'+id+'/undo',{revision:3})
+  const view = await get(id)
+  assert.equal(view.status,'done')
+  assert.equal(view.source,one.source)
+  assert.equal(view.session.source,fixture)
+  assert.equal(view.session.history.length,0)
+  assert.equal(view.session.revision,4)
+  const {id:third} = await submitRound(4,201,randomUUID(),'read-only')
+  const d = (await claim(s.db,'D',15000))!
+  await processJob(s,d)
+  const denied = await get(third)
+  assert.equal(denied.approval,null)
+  assert.equal(denied.source,fixture)
+  assert.match(denied.answer,/read-only/)
+  assert.deepEqual(denied.session.history.map((m:{id:string})=>m.id),[third])
+  console.log('R/4 打断后仍需原审批 → 新轮看到加号 → 两次撤销回到减号 → 只读模式拒绝修改')
+})
+
+test('conversation · 打断中的旧 Worker 不能发布，恢复不退还预算', async () => {
+  const {db,objects}=s
+  const id=await submit(db,randomUUID(),'read','offline')
+  const a=(await claim(db,'A',15000))!
+  const run={ ...startRun(a.task,a.model),id,steps:1 }
+  await publish(db,objects,a,{run,source:fixture})
+  await interrupt(db,id,true,1)
+  await assert.rejects(publish(db,objects,a,{run,source:'late'}),LostLease)
+  await interrupt(db,id,false,1)
+  const b=(await claim(db,'B',15000))!
+  assert.deepEqual([b.epoch,b.steps],[2,1])
+  assert.equal((await readSnapshot(objects,b.snapshot!)).source,fixture)
+  await action(db,id)
+})
+
+test('settings · 配置校验、版本冲突、原审批接管和新任务权限', async t => {
+  const server = control(s,'offline').listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(() => { server.close(); server.closeAllConnections() })
+  const addr = server.address()
+  assert.ok(addr && typeof addr === 'object')
+  const url = 'http://127.0.0.1:'+addr.port
+  const get = async (path:string) => (await fetch(url+path)).json()
+  const post = async (path:string, data:object, status=200, key=randomUUID()) => {
+    const res = await fetch(url+path,{ method:'POST', body:JSON.stringify(data),
+      headers:{'Content-Type':'application/json','Idempotency-Key':key} })
+    assert.equal(res.status,status,path)
+    return res.json()
+  }
+  assert.equal((await fetch(url+'/runtime.js')).status,200)
+  const {revision,config,defaults} = await get('/runtime')
+  assert.deepEqual(config,defaults)
+  assert.equal(config.maxSteps,12)
+  for (const patch of [{maxSteps:0},{maxSteps:25},{maxSteps:1.5},{repeatLimit:1},{stallLimit:7},
+    {systemPrompt:'  '},{systemPrompt:'x\0x'},{systemPrompt:'x'.repeat(4001)},{enabledTools:['read_file','read_file']},
+    {enabledTools:['shell']},{permission:'auto'},{env:{}}]) {
+    await post('/runtime',{ revision,config:{ ...config,...patch } },400)
+  }
+  const key = randomUUID()
+  const task = {task:'fix',runtimeRevision:revision}
+  const {id} = await post('/runs',task,201,key)
+  const next = async () => (await claim(s.db,'worker',15000))!
+  await assert.rejects(processJob(s,await next()),e=>e?.constructor.name==='Waiting')
+  const {approval} = await get('/runs/'+id)
+  const locked = { ...config, permission:'read-only',systemPrompt:'Report findings only.' }
+  const saved = await post('/runtime',{revision,config:locked})
+  assert.equal(saved.revision,revision+1)
+  await post('/runtime',{revision,config},409)
+  await post('/runs',task,409)
+  assert.equal((await post('/runs',task,201,key)).id,id)
+  await post('/runs/'+id+'/approve',{id:approval.id,allow:true})
+  await processJob(s,await next())
+  const original = await get('/runs/'+id)
+  assert.equal(original.runtime.revision,revision)
+  assert.equal(original.runtime.systemPrompt,config.systemPrompt)
+  assert.equal(original.status,'done')
+  assert.match(original.source,/a \+ b/)
+  const readonly = await post('/runs',{ task:'fix',permission:'ask' },201)
+  await processJob(s,await next())
+  const denied = await get('/runs/'+readonly.id)
+  assert.equal(denied.runtime.systemPrompt,locked.systemPrompt)
+  assert.equal(denied.permission,'read-only')
+  assert.ok(!denied.runtime.enabledTools.includes('edit_file'))
+  assert.equal(denied.approval,null)
+  assert.equal(denied.source,fixture)
+  assert.match(denied.answer,/read-only/)
+  const limited = await post('/runtime',{revision:saved.revision,config:{...config,maxSteps:3}})
+  const short = await post('/runs',{task:'fix'},201)
+  const disabled = await post('/runtime',{revision:limited.revision,config:{...config,enabledTools:[]}})
+  await processJob(s,await next())
+  const result = await get('/runs/'+short.id)
+  assert.deepEqual([result.status,result.steps,result.approval],['failed',3,null])
+  assert.match(result.answer,/3-step limit/)
+  const empty = await post('/runs',{task:'fix'},201)
+  await processJob(s,await next())
+  const without = await get('/runs/'+empty.id)
+  assert.deepEqual(without.runtime.enabledTools,[])
+  assert.match(without.answer,/disabled/)
+  assert.equal((await s.db.query('SELECT sandbox_id FROM tiny_attempts WHERE run_id=$1',[empty.id])).rows[0].sandbox_id,null)
+  await post('/runtime',{revision:disabled.revision,config:defaults})
+  console.log('v0 审批接管 → v1 只读 → v2 第 3 步停止 → v3 禁用工具，不启动沙箱')
+})
+
+test('settings · 真实 Worker 请求沿用原系统提示，拒绝模型返回的未授权编辑', async t => {
+  const previous = process.env.OPENAI_BASE_URL
+  const requests: { messages:{role:string,content:string}[],tools:{function:{name:string}}[] }[] = []
+  const server = createServer(async (req,res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    requests.push(JSON.parse(Buffer.concat(chunks).toString()))
+    const edit = { name:'edit_file', arguments:JSON.stringify({ path:'sum.js',before:'a - b',after:'a + b' }) }
+    const message = requests.length === 1
+      ? { tool_calls:[{id:'call1',type:'function',function:edit}] } : { content:'No change.' }
+    res.end(JSON.stringify({choices:[{message}]}))
+  }).listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(() => {
+    server.close()
+    server.closeAllConnections()
+    if (previous === undefined) delete process.env.OPENAI_BASE_URL
+    else process.env.OPENAI_BASE_URL = previous
+  })
+  const addr = server.address()
+  assert.ok(addr && typeof addr === 'object')
+  process.env.OPENAI_BASE_URL = 'http://127.0.0.1:'+addr.port
+  const {revision,config} = await readSettings(s.db)
+  const systemPrompt = 'Explain the checks. Do not edit.'
+  const saved = await saveSettings(s.db,{revision,config:{...config,systemPrompt,enabledTools:['read_file','edit_file']}})
+  const id = await submit(s.db,randomUUID(),'Inspect sum','openai:test',undefined,'read-only')
+  await saveSettings(s.db,{revision:saved.revision,config})
+  await processJob(s,(await claim(s.db,'worker',15000))!)
+  assert.equal(requests.length,2)
+  for (const request of requests) {
+    assert.deepEqual(request.messages[0],{role:'system',content:systemPrompt})
+    assert.deepEqual(request.tools.map(tool => tool.function.name),['read_file'])
+    assert.ok(request.messages.some(m => m.role === 'user' && m.content.includes('Inspect sum')))
+  }
+  assert.equal(JSON.parse(requests[1].messages.at(-1)!.content).status,'denied')
+  const row = (await s.db.query('SELECT snapshot,approval FROM tiny_runs WHERE id=$1',[id])).rows[0]
+  assert.equal(row.approval,null)
+  assert.equal((await readSnapshot(s.objects,row.snapshot)).source,fixture)
+})
+
+test('stream · 迟订阅和重连用整段前缀接续，数据库游标只补事件', async t=>{
+  const api=control(s,'stub').listen(0,'127.0.0.1')
+  t.after(()=>{api.close();api.closeAllConnections()})
+  await once(api,'listening')
+  const address=api.address()
+  assert.ok(address && typeof address!=='string')
+  const id=await submit(s.db,randomUUID(),'stream','stub')
+  const job=(await claim(s.db,'stream-worker',15000))!
+  assert.equal(job.id,id)
+  const path='http://127.0.0.1:'+address.port+'/runs/'+id
+  const seq=(await s.db.query('SELECT max(seq) AS cursor FROM tiny_events WHERE run_id=$1',[id])).rows[0].cursor
+  async function open(cursor:number) {
+    const response=await fetch(path+'/events',{headers:{'Last-Event-ID':String(cursor)},signal:AbortSignal.timeout(5000)})
+    assert.equal(response.status,200)
+    const reader=response.body!.pipeThrough(new TextDecoderStream()).getReader()
+    let bytes=''
+    return {
+      close:()=>reader.cancel(),
+      async next() {
+        for (;;) {
+          const end=bytes.indexOf('\n\n')
+          if (end>=0) {
+            const event=bytes.slice(0,end)
+            bytes=bytes.slice(end+2)
+            if (event.startsWith(':')) continue
+            return event
+          }
+          const {done,value}=await reader.read()
+          assert.equal(done,false)
+          bytes+=value
+        }
+      },
+    }
+  }
+  const emit=(chunk:string)=>s.bus.delta(id,job.epoch,chunk,1,1)
+  function checkFrame(event:string,chunk:string,replace:boolean) {
+    const prefix='event: delta\ndata: '
+    assert.ok(event.startsWith(prefix))
+    assert.deepEqual(JSON.parse(event.slice(prefix.length)),{epoch:job.epoch,chunk,step:1,attempt:1,replace})
+  }
+  emit('首')
+  emit('段')
+  const first=await open(seq)
+  checkFrame(await first.next(),'首段',true)
+  emit('和')
+  checkFrame(await first.next(),'和',false)
+  await first.close()
+  emit('中段')
+  const again=await open(seq)
+  checkFrame(await again.next(),'首段和中段',true)
+  emit('。')
+  checkFrame(await again.next(),'。',false)
+  await again.close()
+  await release(s.db,job,'done','首段和中段。')
+  const ended=await open(seq)
+  const message=await ended.next()
+  assert.match(message,/^id: \d+\ndata: .*"kind":"done"/)
+  await ended.close()
+  const run=await (await fetch(path)).json()
+  assert.equal(run.answer,'首段和中段。')
+  assert.ok(run.events.every((e:{kind:string})=>e.kind!=='delta'))
+})

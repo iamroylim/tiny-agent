@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tiny Agent · 架构与执行边界</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light dark;--ink:var(--foreground,light-dark(#192634,#e2e8f0));--sub:var(--muted-foreground,light-dark(#536478,#aab9c8));--line:var(--border,light-dark(#d5dde6,#384655));--blue:var(--chart-1,light-dark(#2960af,#84baff));--teal:var(--chart-2,light-dark(#07786c,#56d9bf));--gold:var(--chart-3,light-dark(#945510,#edb56b));--base:var(--background,light-dark(white,#111923))}
+body{margin:0 auto;max-width:860px;color:var(--ink);font:14px/1.55 var(--font-sans,system-ui,sans-serif)}
+nav{display:flex;gap:17px;border-bottom:1px solid var(--line);margin-bottom:12px}
+button{font:inherit;cursor:pointer;color:var(--sub);background:none;border:none;padding:8px 1px;border-bottom:2px solid transparent}
+button[aria-pressed=true]{font-weight:650;color:var(--ink);border-color:var(--blue)}
+svg{width:100%;display:block;overflow:visible}
+svg text{fill:var(--ink);font-size:15px;font-weight:600;text-anchor:middle}
+svg .sub,.note{fill:var(--sub);font-weight:400;font-size:12.5px;color:var(--sub)}
+svg .edge{fill:none;stroke:var(--sub);stroke-width:1.45;stroke-linejoin:round}
+svg .node{cursor:pointer}
+svg .node:focus{outline:none}
+svg .node:hover rect,svg .node:focus rect,svg .node.selected rect{stroke-width:2.5;fill-opacity:.18}
+.caption{min-height:82px;border-top:1px solid var(--line);margin-top:10px;padding-top:10px;line-height:1.65}
+.caption b{margin-right:8px}
+.caption p{margin:3px 0;font-size:13px}
+[hidden]{display:none!important}
+#chart{max-height:403px;overflow-y:auto;padding-right:6px}.star{display:grid;grid-template-columns:minmax(138px,1.3fr) 2fr 67px;align-items:center;gap:12px;min-height:35px}
+.star i{display:block;background:var(--blue);height:9px;border-radius:2px}
+.star span:last-child{text-align:right;font-variant-numeric:tabular-nums}
+.star a{color:var(--ink);text-decoration:none;overflow-wrap:anywhere}
+.star a:hover{text-decoration:underline}
+select{font:inherit;color:inherit;background:var(--base);border:1px solid var(--line);border-radius:6px;padding:4px 9px;margin-left:10px}
+svg .short{display:none}
+@media(max-width:550px){nav{gap:13px;font-size:13px}.star{gap:6px;font-size:12px}svg .node text,svg .sub{display:none}svg .node .short{display:block;font-size:23px}.caption p{font-size:14px}.caption{min-height:110px}}
+</style>
+<nav aria-label="视图"><button aria-pressed="true">01　模块架构</button><button aria-pressed="false">02　进程拓扑</button><button aria-pressed="false">03　开源选型</button></nav>
+<section id="map"><div class="canvas"></div>
+<div class="caption" aria-live="polite"></div></section>
+<section id="stars" hidden>
+<label>GitHub Stars <select aria-label="按模块筛选"><option>全部 30 个仓库</option></select></label>
+<p class="note">2026-12-28 · 点击仓库名查看项目。条长按当前分组线性缩放，† 表示该仓库已归档。</p>
+<div id="chart"></div></section>
+<script>
+const projects=[["earendil-works/pi",130058,"编码代理"],["anomalyco/opencode",236978,"编码代理"],["openai/codex",140335,"编码代理"],["Aider-AI/aider",50631,"编码代理"],["shareAI-lab/learn-claude-code",82097,"教学实现"],["HKUDS/nanobot",51040,"轻量助手"],["openai/openai-agents-js",4171,"运行循环"],["vercel/ai",28761,"模型接入"],["langchain-ai/langgraph",46884,"持久化"],["temporalio/temporal",25315,"持久化"],["colinhacks/zod",44730,"工具契约"],["modelcontextprotocol/typescript-sdk",14010,"MCP"],["agentskills/agentskills",28474,"Skills"],["anthropics/skills",212884,"Skills"],["anthropics/sandbox-runtime",8646,"进程隔离"],["containers/bubblewrap",10129,"进程隔离"],["firecracker-microvm/firecracker",38757,"虚拟机"],["e2b-dev/E2B",15397,"云沙箱"],["daytonaio/daytona",71045,"云沙箱"],["mem0ai/mem0",71060,"记忆"],["letta-ai/letta",25849,"记忆"],["langfuse/langfuse",39130,"可观测性"],["Arize-ai/phoenix",12833,"可观测性"],["open-telemetry/opentelemetry-js",3573,"可观测性"],["promptfoo/promptfoo",28934,"评测"],["open-policy-agent/opa",12652,"策略"],["justjake/quickjs-emscripten",1757,"JS 沙箱"],["bellard/quickjs",11220,"JS 引擎"],["agentsmd/agents.md",26244,"项目指令"],["SWE-agent/mini-swe-agent",10961,"教学实现"]]
+const $=s=>document.querySelector(s)
+const tabs=[...document.querySelectorAll('nav button')]
+const groups=[...new Set(projects.map(p=>p[2]))]
+groups.forEach(g=>$('select').add(new Option(g)))
+function chart(){
+ const rows=projects.filter(p=>!$('select').selectedIndex||p[2]===$('select').value).sort((a,b)=>b[1]-a[1])
+ $('#chart').innerHTML=rows.map(([r,n])=>'<div class="star"><a target="_blank" rel="noopener" href="https://github.com/'+r+'">'+r+(r==='daytonaio/daytona'?' †':'')+'</a><i style="width:'+100*n/rows[0][1]+'%"></i><span>'+n.toLocaleString('en-US')+'</span></div>').join('')
+}
+$('select').onchange=chart
+const logic=[
+ [232,7,236,'CLI  /  Harness','任务 · 交互审批 · 输出','blue','同一个入口负责启动、恢复和展示。普通工作区每次编辑均需人确认，非交互环境默认拒绝。'],
+ [17,105,174,'上下文','记忆 · 技能索引','teal','当前轮保留完整的调用与结果对。项目便签只接受人显式写入，技能正文由 load_skill 按需取得。'],
+ [232,105,236,'Runtime  /  Loop','选下一步 · 预算 · 防循环','blue','每轮先记预算再问模型。工具执行前识别同参重复，执行后对比结果证据，重复和无进展分别停止。'],
+ [509,105,174,'模型适配器','脚本  /  Ollama','blue','模型只提交结构化意图。离线脚本固定步骤以便复现，连接本机 Ollama 时由模型动态决定下一步。'],
+ [17,212,174,'恢复点','意图 · 结果 · 已耗预算','teal','调用前先提交 SQLite 检查点。恢复时为未完成的调用补 interrupted，禁止自动重放结果未知的写入。'],
+ [232,212,236,'工具入口  /  Policy','校验 → 禁止 / 询问 / 放行','gold','路径和参数先检查。禁止项不能通过询问放行。编辑前让用户看到确切替换内容，批准只适用于这一次调用。'],
+ [509,212,174,'Trace → Eval','状态 · 耗时 · 断言','teal','Trace 只记录运行元数据。验收直接检查实际文件与工具结果，缺失 Trace 不影响恢复。'],
+ [17,337,174,'内置文件工具','列出 · 读取 · 精确编辑','blue','仅操作显式工作区中受支持的文本文件。编辑要求原文唯一匹配，提交前再次检查内容。'],
+ [263,337,174,'Skill 加载器','按名称取 SKILL.md','blue','程序内置的技能提供步骤建议，正文没有授权能力。修改权限和执行命令都不属于技能格式。'],
+ [509,337,174,'MCP 客户端','stdio → QuickJS','gold','授权后启动固定服务端，发现并调用 JS 验证工具。只传源码和检查表达式，客体没有宿主文件或网络接口。']
+]
+const topology=[
+ [16,12,182,'开发者','任务 / 单次编辑审批','blue','终端接受确认，显示计划替换的路径和内容。无终端时不能代替用户同意。'],
+ [242,12,216,'Node.js 主进程','Harness + Runtime','blue','主进程持有受限文件操作能力，负责决策、落盘与审批。模型无法自行调用 Node.js API。'],
+ [502,12,182,'可选本机模型','Ollama · 127.0.0.1','blue','只有显式运行模型模式才向本机 /api/chat 发送上下文。离线示例完全不需要模型服务。'],
+ [16,145,182,'项目目录','限定文本 · 写入须批准','teal','主进程读取项目和提交编辑。验证器只收到需要执行的文本，不接收宿主目录作为挂载。'],
+ [16,279,182,'私有状态目录','SQLite · 项目隔离','teal','检查点包含对话与文件片段，保存在项目之外。Trace 只记录元数据。不要公开或提交运行数据库。'],
+ [267,170,388,'受信的 MCP 子进程','固定服务端 · 官方 SDK · stdio','gold','这里运行仓库自带代码。stdio 只是传输协议，不能阻止恶意服务器访问宿主，因此不接受任意本地命令。'],
+ [267,292,388,'QuickJS  /  WebAssembly','新建 JS 上下文 · 限时 · 限内存','gold','只对客体提供 ECMAScript 内建能力，无 Node、文件、网络或 shell 桥接。这一层适合小型纯函数，无法运行完整项目测试。']
+]
+function draw(mode){
+ const nodes=mode?topology:logic
+ const short=mode?['开发者','Node 主进程','本机模型','项目目录','私有 SQLite','MCP 子进程 · stdio','QuickJS · WASM']:['CLI / Harness','上下文','Runtime','模型适配器','恢复点','校验与审批','Trace → Eval','文件工具','技能加载','MCP 客户端']
+ const label=(x,y,t)=>'<text x="'+x+'" y="'+y+'" class="sub">'+t+'</text>'
+ const arrow=(d,both=false,dash=false)=>'<path d="'+d+'" class="edge" marker-end="url(#a)" '+(both?'marker-start="url(#a)" ':'')+(dash?'stroke-dasharray="4 4"':'')+'/>'
+ let svg='<svg viewBox="0 0 700 416" role="group" aria-label="'+(mode?'进程拓扑':'模块架构')+'"><defs><marker id="a" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto-start-reverse"><path d="M0 0L6 3L0 6" fill="var(--sub)"/></marker></defs>'
+ svg+=mode?
+ arrow('M201 43H239',true)+arrow('M461 43H499',true,true)+arrow('M253 77V88H107V141',true)+arrow('M284 77V106H219V310H201',true)+
+ '<rect x="242" y="129" width="440" height="270" fill="none" rx="16" stroke="var(--gold)" stroke-dasharray="5 4"/>'+
+ arrow('M421 77V166',true)+label(502,114,'stdio  ·  JSON-RPC')+label(568,151,'按需启动  /  调用后关闭')+
+ arrow('M462 236V288',true)+label(546,266,'源码 ⇄ 结果')+label(462,381,'无文件、网络、进程桥接'):
+ arrow('M350 72V101',true)+arrow('M194 136H229')+arrow('M471 136H506',true)+arrow('M350 170V208',true)+label(387,193,'调用 / 结果')+
+ arrow('M286 170V186H103V208',true,true)+arrow('M444 170V186H594V208',false,true)+
+ arrow('M350 277V333',true)+arrow('M314 277V303H104V333',true)+arrow('M386 277V303H596V333',true)
+ nodes.forEach(([x,y,w,name,sub,c],i)=>{
+ const cx=x+w/2
+ svg+='<g class="node" tabindex="0" role="button" aria-label="'+name+'" data-i="'+i+'"><rect x="'+x+'" y="'+y+'" width="'+w+'" height="62" rx="10" stroke="var(--'+c+')" fill="var(--'+c+')" fill-opacity=".06"/><text x="'+cx+'" y="'+(y+26)+'">'+name+'</text>'+label(cx,y+47,sub)+'<text class="short" x="'+cx+'" y="'+(y+39)+'">'+short[i]+'</text></g>'
+ })
+ $('.canvas').innerHTML=svg+'</svg>'
+ const select=i=>{
+ document.querySelectorAll('.node').forEach((n,j)=>n.classList.toggle('selected',j===i))
+ $('.caption').innerHTML='<b>'+nodes[i][3]+'</b><span class="note">选择图中节点查看职责</span><p>'+nodes[i][6]+'</p>'
+ }
+ document.querySelectorAll('.node').forEach((n,i)=>{n.onclick=()=>select(i);n.onkeydown=e=>{if(['Enter',' '].includes(e.key)){e.preventDefault();select(i)}}})
+ select(mode?5:2)
+}
+function show(i){
+ tabs.forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)))
+ $('#map').hidden=i===2;$('#stars').hidden=i!==2
+ if(i===2)chart();else draw(i)
+}
+tabs.forEach((b,i)=>b.onclick=()=>show(i))
+show(0)
+</script>
+</html>

@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tiny Agent · 换了 Worker，代码还在吗？</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:var(--foreground,#17273e);font:14px/1.55 var(--font-sans,system-ui,sans-serif)}
+main{max-width:850px;margin:auto}
+button{font:inherit;color:inherit;cursor:pointer;border:0;background:transparent;border-radius:7px;padding:7px 6px}
+button:focus-visible{outline:3px solid var(--ring,#3b94ed);outline-offset:2px}
+[hidden]{display:none!important}
+nav,.choices{display:grid;gap:5px}
+nav{grid-template-columns:repeat(4,minmax(0,1fr))}
+.choices{grid-template-columns:repeat(3,minmax(0,1fr))}
+nav{padding:4px;background:var(--secondary,#eef1f6);border-radius:var(--radius,11px);margin-bottom:10px}
+nav button{font-weight:600;line-height:1.4}
+nav button[aria-pressed=true]{color:var(--foreground,#182c4c);background:var(--card,#fff);box-shadow:0 1px 4px #0c203819}
+nav span{opacity:.6;margin-right:8px;font:12px var(--font-mono,monospace)}
+p,h2,h3,ol,dl,dd{margin:0}
+code{font:0.94em/1.48 var(--font-mono,ui-monospace,monospace);overflow-wrap:anywhere}
+.board{--blue:#75acff;--teal:#4bdab1;--gold:#ffbe59;--violet:#c7a0ff;--red:#ff8882;--sub:#b2bdce;--ink:#10151e;background:var(--ink);color:#f3f6fb;border-radius:var(--radius,12px);padding:16px}
+.choices{background:#1b2433;padding:4px;border-radius:10px;margin-bottom:14px}
+.choices button{display:flex;align-items:center;justify-content:center;gap:7px;color:#cdd7e7;font-weight:600}
+.choices button:hover,.faults button:hover{background:#293447}
+.choices button[aria-pressed=true],.faults button[aria-pressed=true]{background:#2a405e;box-shadow:inset 0 0 0 1px #709ee3;color:#fff}
+em{font-style:normal;font-size:11px;font-weight:600;color:var(--accent-color,var(--blue));letter-spacing:.04em}
+.teal{--accent-color:var(--teal)}
+.blue{--accent-color:var(--blue)}
+.violet{--accent-color:var(--violet)}
+.gold{--accent-color:var(--gold)}
+.red{--accent-color:var(--red)}
+.map{display:grid;grid-template-columns:minmax(0,1.18fr) 88px minmax(0,1fr);grid-template-areas:"user http api" ". . queue" "runtime own pg" "runtime wake bus" "runtime file store" "ipc . ." "env env env"}
+.node{display:flex;flex-direction:column;justify-content:center;min-width:0;padding:10px 13px;border-radius:12px;border:1px solid color-mix(in srgb,var(--accent-color) 76%,transparent);background:color-mix(in srgb,var(--accent-color) 5%,var(--ink))}
+h3{font-size:15px;line-height:1.45;font-weight:660;display:flex;align-items:center;gap:7px}
+h3 svg{width:18px;height:18px;color:var(--accent-color);flex:none}
+.node>p,.micro{color:var(--sub);font-size:13px;margin-top:3px}
+.user{grid-area:user}.api{grid-area:api}.pg{grid-area:pg}.bus{grid-area:bus}.store{grid-area:store}
+.http{grid-area:http}.queue{grid-area:queue}.own{grid-area:own}.wake{grid-area:wake}.file{grid-area:file}.ipc{grid-area:ipc}
+.wire{display:flex;flex-direction:column;align-items:center;justify-content:center;color:var(--accent-color);font-size:12px;line-height:1.65}
+.wire i{width:100%;position:relative;height:1.5px;background:currentColor;margin:3px 0}
+.wire i:after,.wire i:before{content:"";position:absolute;top:-3.4px;right:0;border-left:7px solid currentColor;border-top:4px solid transparent;border-bottom:4px solid transparent}
+.wire i:before{transform:rotate(180deg);right:auto;left:0}
+.wake i:after{display:none}
+.stem{display:flex;align-items:center;justify-content:center;color:var(--accent-color);font-size:12px;line-height:1;gap:8px;height:32px}
+.stem:before{content:"";width:8px;height:100%;background:currentColor;clip-path:polygon(40% 0,60% 0,60% 76%,100% 76%,50% 100%,0 76%,40% 76%)}
+.bus,.store{margin-top:10px}
+.wake,.file{margin-top:10px}
+.runtime{grid-area:runtime;justify-content:space-between;gap:9px;padding:13px}
+.slot{background:#121b29;border:1px solid #3e526e;padding:8px 10px;border-radius:8px}
+.slot b{font-size:13px;color:#cfe1ff}
+.slot.active{border-color:#669dee;background:#1a2c48}
+.slot.active b{color:var(--blue)}
+.model{display:flex;align-items:center;color:var(--violet);border-top:1px solid #3b4159;padding-top:8px;gap:6px;font-size:13px}
+.env{grid-area:env;gap:9px;border-style:dashed;padding:11px 13px}
+.env h3{color:var(--red)}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+.pair>div{background:#101721;border-radius:8px;padding:9px 11px}
+.pair b{color:var(--accent-color);font-size:13px}
+.note{padding:12px 0 2px;line-height:1.7}
+.note b{margin-right:5px}
+.legend{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--sub);margin-top:10px}
+h2{font-size:17px;line-height:1.45}
+.path{margin:15px 0 4px;list-style:none;counter-reset:step;padding:0}
+.path li{position:relative;counter-increment:step;display:grid;grid-template-columns:125px 1fr;align-items:start;gap:8px;padding:0 0 18px 40px}
+.path li:last-child{padding-bottom:0}
+.path li:not(:last-child):after{content:"";position:absolute;left:13px;top:27px;bottom:-1px;border-left:1px solid #546580}
+.path li:before{content:counter(step);position:absolute;left:0;top:-2px;display:grid;place-items:center;width:25px;height:25px;border-radius:50%;font:600 13px var(--font-mono,monospace);border:1px solid var(--accent-color);color:var(--accent-color)}
+.path b{color:var(--accent-color)}
+.path p,.detail{color:#c1ccdc;font-size:13px;line-height:1.68}
+.path code,.detail code{color:#edf1ff}
+.example{padding:11px 13px;margin:14px 0;border-radius:8px;background:#202a3c;color:#d9e6ff}
+.faults{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin-top:15px}
+.faults button{padding:13px;text-align:left;border:1px solid #3b4b60;border-radius:10px;display:flex;flex-direction:column}
+.faults strong{color:var(--accent-color);font-size:15px}
+.faults button[aria-pressed=true]{border-color:var(--accent-color);box-shadow:none;background:#1d2a3d}
+.answer{padding:13px;border-radius:9px;background:#1b2636;margin-top:13px}
+.answer b{display:block;margin-bottom:5px;color:var(--accent-color)}
+@media(max-width:625px){
+  .map{grid-template-columns:minmax(0,1.12fr) 68px minmax(0,1fr)}
+  .node{padding:9px}.wire{font-size:11px}
+  .choices button{gap:3px;flex-direction:column;font-size:13px}
+  nav span{display:none}
+}
+@media(max-width:535px){
+  nav button{font-size:13px;padding:7px 1px}
+  .map{grid-template-columns:minmax(0,1fr) 58px minmax(0,1fr);grid-template-areas:"user http api" ". . queue" "runtime own pg" "runtime wake bus" "runtime file store" "ipc ipc ipc" "env env env"}
+  .board{padding:12px}
+  h3{font-size:13px;gap:4px}
+  .map h3 svg{display:none}
+  .node>p,.micro,.model,.slot b,.pair b{font-size:12px}
+  .slot{padding:6px}
+  .model,.pair{display:block}.model span{white-space:nowrap}
+  .pair>div+div{margin-top:7px}
+  .stem,.wire{font-size:11px}
+  .choices button{padding:5px 1px}
+  .path li{grid-template-columns:1fr;gap:3px;padding-left:38px}
+  .faults button{padding:10px}.faults strong{font-size:13px}
+  .runtime{justify-content:center}
+}
+@media(max-width:390px){
+  .map{grid-template-columns:minmax(0,1fr) 51px minmax(0,1fr)}
+  .wire span{max-width:47px;text-align:center;line-height:1.3;margin:3px 0}
+  .node{padding:8px}
+  .choices{gap:2px}
+  .node h3{overflow-wrap:anywhere}
+}
+
+#fleet .choices{margin:13px 0}
+.trio,.duo{display:grid;gap:10px;text-align:center;grid-template-columns:repeat(3,minmax(0,1fr))}
+.duo{grid-template-columns:repeat(2,minmax(0,1fr))}
+#fleet .node{padding:9px 5px}
+#fleet .node b{color:var(--accent-color)}
+#fleet .node p{font-size:12px}
+#fleet .layer{margin-bottom:0;align-items:center}
+.branch{width:100%;height:35px;display:block;color:var(--teal)}
+.branch path{stroke:currentColor;stroke-width:1.5;vector-effect:non-scaling-stroke;fill:none}
+#fleet .layer b{font-size:14px}
+#fleet .node>strong{font-size:13px}
+#fleet .trio .node{justify-content:flex-start}
+#fleet .stem{white-space:nowrap}
+#fleet .trio .stem{font-size:11px;gap:4px}
+.pipes{width:100%;height:52px;display:block}
+.pipes path{stroke:currentColor;stroke-width:2.3;fill:none;vector-effect:non-scaling-stroke}
+.pipes #gap{stroke:var(--ink);stroke-width:7}
+.pipes .dot{fill:currentColor}
+.host{border:1px dashed #c4696d;padding:8px 0;border-radius:10px;background:#22191f;color:var(--red);font-size:13px}
+.host .duo{gap:4px;margin-top:6px;padding:0 3px}
+.vm{background:var(--ink);border-radius:7px;font-size:13px;color:var(--accent-color);padding:5px 0}
+.vm small{display:block;color:var(--sub);font-size:12px}
+.dormant{--accent-color:var(--sub)}
+#fleet .choices button{font-size:13px}
+@media(max-width:535px){
+  #fleet .trio,#fleet .duo{gap:6px}
+  #fleet .node b,#fleet .layer b{font-size:13px}
+  #fleet .choices button{font-size:12px}
+  .pipes{height:40px}
+  .host{font-size:12px}
+  .vm{font-size:12px}
+  #fleet .host .duo{gap:3px}
+  #fleet .layer{text-align:center}
+  nav button{font-size:12px}
+}
+</style>
+</head>
+<body>
+<main aria-label="Tiny Agent 会话与工作区">
+<noscript>请允许此离线页面运行 JavaScript 来切换场景，或查阅同目录下的会话与工作区设计。</noscript>
+<nav aria-label="学习视图">
+<button aria-pressed="true" aria-controls="network"><span>01</span>会话拓扑</button>
+<button aria-pressed="false" aria-controls="fleet"><span>02</span>多机并发</button>
+<button aria-pressed="false" aria-controls="calls"><span>03</span>调用七步</button>
+<button aria-pressed="false" aria-controls="storage"><span>04</span>存储与故障</button>
+</nav>
+<section id="network" aria-label="会话拓扑">
+<div class="board">
+<div class="choices" role="group" aria-label="选择场景">
+<button aria-pressed="false">审批接管 <em class="teal">实测</em></button>
+<button aria-pressed="true">第二轮 <em>实测</em></button>
+<button aria-pressed="false">沙箱重建 <em class="gold">扩展</em></button>
+</div>
+<div class="map">
+<div class="user node blue"><h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="14" rx="3"/><path d="M7 21h10M12 18v3M7 9h10M7 13h6"/></svg><span id="request"></span></h3><p id="intent"></p></div>
+<div class="http wire blue"><span>HTTP</span><i></i><span>SSE</span></div>
+<div class="api node blue"><h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 7.5h2M7 17.5h2"/></svg>Control · 接入</h3><p id="control"></p></div>
+<div class="queue stem teal" id="queue"></div>
+<div class="runtime node blue">
+<h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M10 9l4 3-4 3Z"/></svg>Worker · Runtime</h3>
+<div class="slot"><b id="last"></b><p class="micro" id="old"></p></div>
+<div class="slot active"><b id="next"></b><p class="micro" id="fresh"></p></div>
+<div class="model">模型网关 ⇄ <span id="model"></span></div>
+</div>
+<div class="own wire teal"><span>认领</span><i></i><span>提交</span></div>
+<div class="pg node teal"><h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/></svg><span id="db"></span></h3><p id="truth"></p></div>
+<div class="wake wire gold"><span>唤醒</span><i></i></div>
+<div class="bus node gold"><h3 id="bus"></h3><p id="signal"></p></div>
+<div class="file wire violet"><span>取源码</span><i></i><span>存进度</span></div>
+<div class="store node violet"><h3 id="object"></h3><p id="source"></p></div>
+<div class="ipc stem red" id="transport"></div>
+<div class="env node red">
+<h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></svg><span id="isolation"></span></h3>
+<div class="pair"><div class="teal"><b id="copy"></b><p class="micro" id="contents"></p></div><div class="violet"><b id="separate"></b><p class="micro" id="apart"></p></div></div>
+</div>
+</div>
+<p class="legend" id="evidence"></p>
+</div>
+<p class="note" aria-live="polite" id="takeaway"></p>
+</section>
+<section id="fleet" hidden aria-label="多会话部署推演">
+<div class="board">
+<h2>三个会话，两个 Worker</h2>
+<p class="micro">扩展推演 · 每个 Worker 从 PG 认领一个任务。这里假设可以复用远程沙箱。</p>
+<div class="choices" role="group" aria-label="切换调度时刻">
+<button aria-pressed="false">① 同时提交</button>
+<button aria-pressed="true">② S 发第二轮</button>
+<button aria-pressed="false">③ 主机 A 离线</button>
+</div>
+<div class="trio">
+<div class="node blue"><b>会话 S</b><p id="ss"></p></div>
+<div class="node violet"><b>会话 T</b><p id="st"></p></div>
+<div class="node teal"><b>会话 U</b><p id="su"></p></div>
+</div>
+<div class="trio" aria-label="三条会话均通过 HTTP 和 SSE 连接"><div class="stem blue">HTTP / SSE</div><div class="stem violet">HTTP / SSE</div><div class="stem teal">HTTP / SSE</div></div>
+<div class="node layer blue"><b>负载均衡 → Control 副本</b><p>接收消息、审批与取消，按任务 ID 返回进度</p></div>
+<div class="stem teal">写入 PG</div>
+<div class="trio">
+<div class="node gold"><b>Redis</b><p>通知与增量<br>路由缓存</p></div>
+<div class="node teal"><b>PostgreSQL</b><p>任务队列<br>版本与绑定</p></div>
+<div class="node violet"><b>S3 / OSS</b><p>源码与进度<br>按版本取回</p></div>
+</div>
+<svg class="branch" viewBox="0 0 600 35" preserveAspectRatio="none" role="img" aria-label="两个 Worker 分别从 PostgreSQL 认领任务">
+<path d="M300 0V14H150V32m-5-5 5 6 5-6M300 14H450V32m-5-5 5 6 5-6"/>
+</svg>
+<div class="duo">
+<div id="pod1" class="node teal"><strong>Worker 1</strong><b id="w1"></b></div>
+<div id="pod2" class="node blue"><strong>Worker 2</strong><b id="w2"></b></div>
+</div>
+<svg class="pipes" viewBox="0 0 600 52" preserveAspectRatio="none" aria-hidden="true">
+<g id="line1"><path id="link1"/><circle class="dot" cy="49" r="3.7" id="dot1"/></g>
+<g id="line2"><path id="gap"/><path id="link2"/><circle class="dot" cy="49" r="3.7" id="dot2"/></g>
+</svg>
+<div class="duo">
+<div class="host"><b id="hostA">Host A · 执行节点</b><div class="duo">
+<div id="slot1" class="vm blue">#101<small id="v1"></small></div>
+<div id="slot2" class="vm violet">#102<small id="v2"></small></div>
+</div></div>
+<div class="host"><b>Host B · 执行节点</b><div class="duo">
+<div id="slot3" class="vm teal">#103<small id="v3"></small></div>
+<div id="slot4" class="vm dormant">#104<small id="v4"></small></div>
+</div></div>
+</div>
+<p class="legend">彩线表示工具调用去向。Host 校验绑定与执行权，再将限定动作转给客体。</p>
+</div>
+<p class="note" aria-live="polite" id="route"></p>
+</section>
+<section id="calls" hidden aria-label="一次检查的调用链">
+<div class="board">
+<h2>修完加法后，谁来执行第 5 步？</h2>
+<p class="micro">v0.2 · Lab 实际路径　/　前一步已批准对 sum.js 的修改</p>
+<div class="example"><code>check_js　sum(2, 3) === 5 &amp;&amp; sum(-2, 2) === 0</code></div>
+<ol class="path">
+<li class="blue"><b>模型提出检查</b><p>离线脚本返回工具名、文件名和表达式。模型给出请求，执行者由程序选择。</p></li>
+<li class="violet"><b>保存待执行调用</b><p>Runtime 先将 <code>R1/5</code> 记入 pending。此刻断电，接管者能找到同一次检查。</p></li>
+<li class="blue"><b>分派只读动作</b><p>Worker 将检查与编辑分开。<code>R1/4</code> 的批准只用于那次替换，检查无需借用它。</p></li>
+<li class="red"><b>送到 envd</b><p>通过进程间通信传入调用编号、认领代数和源码。envd 核对重复请求，创建临时副本，工具层检查参数与路径。</p></li>
+<li class="red"><b>进入 QuickJS</b><p>受信 MCP 服务通过标准输入输出接收请求，QuickJS 在新的上下文里计算表达式。这里没有开放 Shell。</p></li>
+<li class="teal"><b>回传结果</b><p>工具得到 <code>true</code>，envd 清理临时目录。结果仍在 Worker 内存里，此时崩溃可能重算。</p></li>
+<li class="teal"><b>提交这一步</b><p>保存结果、清掉 pending，上传新快照。通过租约校验、提交数据库指针后，第 6 步才能沿用这次结果。</p></li>
+</ol>
+</div>
+<p class="note"><b>换成远程沙箱时</b>主要替换第 4 到第 6 步。Worker 用受信 RPC 联系宿主管理器，再经 vsock 将限定输入交给客体。审批、预算和最终提交权仍留在外面。</p>
+</section>
+<section id="storage" hidden aria-label="存储分工和故障">
+<div class="board">
+<h2>四种存储，少一个会怎样？</h2>
+<p class="micro">选择一项查看故障后果。以下均为架构推演，不会操作服务。</p>
+<div class="faults" role="group" aria-label="模拟服务故障">
+<button class="teal" aria-pressed="false"><strong>PostgreSQL</strong><span class="micro">哪次提交生效 · 谁能写</span></button>
+<button class="gold" aria-pressed="true"><strong>Redis</strong><span class="micro">唤醒 Worker · 推送增量</span></button>
+<button class="violet" aria-pressed="false"><strong>S3 / OSS</strong><span class="micro">不可变对象 · 源码与进度</span></button>
+<button class="blue" aria-pressed="false"><strong>NAS / NFS · 可选</strong><span class="micro">跨机器共享目录 · 大项目</span></button>
+</div>
+<div id="failure" class="answer gold" aria-live="polite"><b id="effect"></b><p class="detail" id="impact"></p><p class="detail" id="recover"></p></div>
+<div class="example"><b>还有一块临时盘</b><p class="micro">envd 每次新建目录，写入本次 sum.js，执行后删除。构建缓存将来也可以放这里。需要跨轮保留的文件，必须另有已提交的版本。</p></div>
+<p class="legend">Lab 使用 PGlite、本地文件和进程内信号。Cloud 使用 PostgreSQL、S3 兼容存储与 Redis。两者都无需 NAS。</p>
+</div>
+<p class="note"><b>从会话找回一份文件</b>先在数据库找到已发布的 Run，再由 Run 的快照键去对象存储取源码。能查到版本号，只说明知道该读哪个对象。</p>
+</section>
+</main>
+<script>
+const scenes = [
+  {
+    request:'浏览器 · 批准 R1/4',intent:'只批准这一次替换',control:'写入决定，原任务重新排队',queue:'原 R1 入队',
+    last:'A · 第 1 次认领',old:'第 4 步停下，释放租约。暂存 a − b 和修改提案。',
+    next:'B · 第 2 次认领',fresh:'沿用第 4 步的调用编号。编辑后检查，第 6 步结束。',model:'固定脚本',
+    db:'PGlite',truth:'R1 继续运行 · epoch 变为 2',
+    bus:'进程内通知',signal:'本地唤醒，不依赖 Redis',object:'本地快照文件',source:'完整 Run、待执行动作与源码',
+    transport:'IPC · 传入本次调用',isolation:'envd · 每次调用重建临时目录',
+    copy:'第 4 步 · edit_file',contents:'应用已批准的替换，返回 a + b。',
+    separate:'第 5 步 · check_js',apart:'新目录收到加法副本，检查返回 true。',
+    evidence:'临时 Lab 实测 · 关闭 A 的 envd 后，由 B 接管同一个 Run。',
+    summary:'接管保留进度。',explain:'第 4 步已计入预算，B 直接处理原提案。此时再给 B 一条未带会话的任务，仍从减法开始。'
+  },
+  {
+    request:'会话 S · 第 2 轮',intent:'“再测 −2 加 2。”',control:'接收新消息，返回 R2 的 ID',queue:'提交新任务 R2',
+    last:'Worker A · 上轮 R1',old:'修复并通过复核。会话 S 的第 1 版指向 R1。',
+    next:'Worker B · 本轮 R2',fresh:'加载问答和加法源码。步数归零，预算重置。',model:'固定脚本',
+    db:'PostgreSQL',truth:'S → 第 1 版 → R1 的快照键',
+    bus:'Redis',signal:'通知可丢，仍可从 PG 认领',object:'S3 / OSS',source:'从 R1 只取源码，R2 另存进度',
+    transport:'IPC · 传入 a + b',isolation:'envd · 用已发布的源码重建，Worker 无需固定',
+    copy:'会话 S · 延续第 1 版',contents:'读到 a + b，sum(−2, 2) 得到 0。',
+    separate:'另一个会话 T · 初始版',apart:'独立副本仍为 a − b，同一检查得到 −4。',
+    evidence:'Lab 已验证跨轮续接。图中展示对应的 Cloud 部件。',
+    summary:'会话保留已发布的文件和对话。',explain:'R2 不继承 R1 的审批、待办、结束标记或预算。即使 B 用的是一台全新的机器，读到的也应是同一版本。'
+  },
+  {
+    request:'会话 S · 继续验证',intent:'上一次使用的 #101 已损坏',control:'任一副本均可接收消息',queue:'提交新任务 R2',
+    last:'原环境 #101 · 已失效',old:'主机 A 失联。旧绑定代数为 7，禁止再使用。',
+    next:'Worker B · 恢复文件',fresh:'取第 1 版源码，核对环境版本。只向独立副本写入。',model:'外部模型',
+    db:'PostgreSQL',truth:'S 的绑定更新为 #104 · 第 8 代',
+    bus:'Redis · 路由缓存',signal:'旧地址失效，从 PG 刷新',object:'S3 / OSS',source:'恢复文件，不恢复旧进程',
+    transport:'RPC → Host → vsock',isolation:'可选 microVM · 主机 B 接收新绑定',
+    copy:'#104 · 会话 S / 第 8 代',contents:'按固定环境版本，用 a + b 重建工作区。',
+    separate:'#101 · 迟到的返回值',apart:'绑定已变化，旧输出无权覆盖当前版本。',
+    evidence:'扩展实验 · 仅在需要复用远程环境时引入绑定。当前未部署 microVM。',
+    summary:'工作区身份比机器寿命更长。',explain:'执行环境的绑定代数负责淘汰旧实例。任务的 epoch 只在同一 Run 内比较，无法代替跨任务的绑定检查。'
+  }
+]
+const failures = [
+  ['数据库失联 · 暂停提交','无法确认租约和最新版本。即使 Worker 手中已有结果，也不能对用户宣布提交成功。','连接恢复后先读状态，按当前租约和已提交指针继续。'],
+  ['Redis 断线 · 实时性下降','Cloud 中，正在输出的部分字符可能丢失。已提交的任务、审批和版本仍在 PG。','空闲 Worker 每秒轮询一次。SSE 从事件序号补读持久进度，无法逐字找回未保存的增量。'],
+  ['对象读失败 · 知道版本，拿不到文件','PG 里有键也无法还原源码。v0.2 的任务详情可能返回 503，不能退回减法模板继续执行。','目标是保留事件、拒绝和取消，暂停依赖该快照的批准。对象恢复后按原键重读。'],
+  ['共享目录掉线 · 先确认它存什么','当前练习不依赖 NAS。大项目若只缓存可重建副本，可在其他节点重新准备。','若目录存着唯一的未归档文件，必须等待存储恢复或还原备份。换一台虚拟机无法找回这些文件。']
+]
+const el = id => document.getElementById(id)
+function select(group, initial, show) {
+  const buttons = [...document.querySelectorAll(group+' button')]
+  function activate(i) {
+    buttons.forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)))
+    show(i,buttons[i])
+  }
+  buttons.forEach((b,i)=>b.addEventListener('click',()=>activate(i)))
+  activate(initial)
+}
+select('nav',0,(_,b)=>{
+  for (const section of document.querySelectorAll('main > section')) section.hidden = section.id !== b.getAttribute('aria-controls')
+})
+select('#network .choices',1,i=>{
+  const {summary,explain,...nodes}=scenes[i]
+  for(const [id,value] of Object.entries(nodes)) el(id).textContent = value
+  const title=document.createElement('b')
+  title.textContent=summary
+  el('takeaway').replaceChildren(title,explain)
+})
+select('.faults',1,(i,b)=>{
+  el('failure').className='answer '+b.className
+  ;['effect','impact','recover'].forEach((id,j)=>el(id).textContent=failures[i][j])
+})
+const moments = [
+  {sessions:['R1 执行中','独立执行','等待空位'], jobs:['S · 第 1 轮','T · 第 1 轮'], slots:['S 使用','T 使用','空闲','空闲预热'], targets:[1,2],
+    text:'这一刻只有两个执行位置。S 和 T 并行，U 的任务已写进 PG，暂时不用分配沙箱。哪一个 Worker 先空闲，就由它来竞争下一条任务。'},
+  {sessions:['R2 执行中','已结束','开始执行'], jobs:['U · 第 1 轮','S · 第 2 轮'], slots:['S 使用','T 空闲','U 使用','空闲预热'], targets:[3,1],
+    text:'S 和 T 先后结束，Worker 1 接下 U。S 的第二轮交给 Worker 2。它可以复用 #101，但要先验证会话绑定，并加载 R1 已发布的第 1 版。'},
+  {sessions:['重建副本','按需恢复','继续执行'], jobs:['U · 第 1 轮','S · 第 2 轮'], slots:['已失效','已失效','U 使用','S 重建'], targets:[3,4],
+    text:'主机 A 离线，#101 和 #102 一起失效。假设 R2 尚未创建首个检查点，Worker 2 用 R1 已发布的源码在 #104 重建。若 R2 已有检查点，优先读 R2。U 仍在 #103。'}
+]
+select('#fleet .choices',1,i=>{
+  const {sessions,jobs,slots,targets,text}=moments[i]
+  const colors=['blue','violet','teal','blue']
+  ;['ss','st','su'].forEach((id,j)=>el(id).textContent=sessions[j])
+  el('hostA').textContent=i===2?'Host A · 离线':'Host A · 执行节点'
+  slots.forEach((label,j)=>{
+    el('slot'+(j+1)).className='vm '+(targets.includes(j+1)?colors[j]:'dormant')
+    el('v'+(j+1)).textContent=label
+  })
+  targets.forEach((target,j)=>{
+    const worker=j+1, x=150+j*300, y=75+(target-1)*150
+    const path='M'+x+' 0 C'+x+' 25 '+y+' 25 '+y+' 49'
+    const color=colors[target-1]
+    el('pod'+worker).className='node '+color
+    el('w'+worker).textContent=jobs[j]+' → #'+(100+target)
+    el('line'+worker).style.color='var(--'+color+')'
+    el('dot'+worker).setAttribute('cx',y)
+    el('link'+worker).setAttribute('d',path)
+    if(j===1)el('gap').setAttribute('d',path)
+  })
+  el('route').textContent=text
+})
+</script>
+</body>
+</html>
