@@ -100,7 +100,10 @@
             </details>
             <p class="run-id muted">任务 ID <span id="run-id"></span></p><p id="calendar-receipt" class="notice" role="status" hidden></p><div id="receipts"></div><div id="responding" role="status" hidden><i></i> 等待模型输出…</div>
             <div id="live-reply" hidden><div class="row"><span id="stream-status" role="status">Tiny Agent · 流式输出中</span><button type="button" id="stop-stream">停止生成</button></div>
-              <pre id="delta" hidden></pre></div><div id="answer" aria-live="polite" hidden></div>
+              <details id="thinking-live" hidden><summary>思考过程</summary><pre id="thinking-delta"></pre></details>
+              <pre id="delta" hidden></pre></div>
+            <details id="thinking-final" hidden><summary>查看思考过程</summary><pre id="thinking-body"></pre></details>
+            <div id="answer" aria-live="polite" hidden></div>
           </section>
           <section id="evidence" hidden><h2 id="review-title">确认操作</h2>
             <div id="proposal" hidden><p class="muted">待审操作 · <code id="path"></code></p><div class="code-grid">

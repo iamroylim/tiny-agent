@@ -43,7 +43,9 @@ export function inspect(view,api) {
     const cachedText = row.cached_tokens != null
       ? row.cached_tokens.toLocaleString() + (row.input_tokens > 0 ? ` (${Math.round(row.cached_tokens / row.input_tokens * 100)}%)` : '')
       : null
-    metric('实际输入 / 输出', (row.input_tokens ?? '—')+' / '+(row.output_tokens ?? '—')+(cachedText ? ` · 缓存 ${cachedText}` : ''))
+    const reasoningText = row.reasoning_tokens != null ? row.reasoning_tokens.toLocaleString() : null
+    metric('实际输入 / 输出', (row.input_tokens ?? '—')+' / '+(row.output_tokens ?? '—')
+      +(cachedText ? ` · 缓存 ${cachedText}` : '')+(reasoningText ? ` · 思考 ${reasoningText}` : ''))
     metric(strategies[r.strategy] ?? r.strategy,r.summaryTokensUsed+' 摘要 Token')
     help += ` ${r.tokenizer} · 保留 ${r.historyKept} 轮问答、${r.toolsKept} 对工具记录，缩减 ${r.pruned} 份输出。`
   } else help = '本步尚未记录模型输入。'

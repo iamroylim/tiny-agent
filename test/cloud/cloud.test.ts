@@ -322,7 +322,10 @@ test('routing · 冻结候选，先登记再请求，两个 HTTP 请求只消耗
     const { rows } = await s.db.query('SELECT routes FROM tiny_dispatches WHERE run_id=$1', [id])
     states.push(rows[0].routes.at(-1).outcome)
     if (req.url === '/api/chat') return res.writeHead(503).end()
-    res.end(JSON.stringify({ choices:[{message:{content:'完成'}}], usage:{prompt_tokens:12,prompt_tokens_details:{cached_tokens:8}} }))
+    res.end(JSON.stringify({
+      choices:[{message:{content:'完成',reasoning_content:'思'.repeat(24_000)}}],
+      usage:{prompt_tokens:12,prompt_tokens_details:{cached_tokens:8},completion_tokens_details:{reasoning_tokens:6}},
+    }))
   }).listen(0, '127.0.0.1')
   await once(server,'listening')
   t.after(() => { server.close(); server.closeAllConnections() })
@@ -348,11 +351,18 @@ test('routing · 冻结候选，先登记再请求，两个 HTTP 请求只消耗
   assert.equal(rows[0].input_tokens,12)
   assert.equal(rows[0].output_tokens,null)
   assert.equal(rows[0].cached_tokens,8)
+  assert.equal(rows[0].reasoning_tokens,6)
+  const { rows: [runRow] } = await s.db.query('SELECT answer FROM tiny_runs WHERE id=$1', [id])
+  assert.equal(runRow.answer, '完成')
   const trace = await traceDetail(s.db,id)
   assert.equal(trace?.status,'done')
   const span = trace?.spans.find((v:{kind:string})=>v.kind==='generation')
   assert.equal(span?.name,'openai:backup')
   assert.equal(span?.tokens,null)
+  assert.equal(span?.output.truncated,undefined)
+  assert.equal(span?.output.usage?.reasoning,6)
+  assert.equal(span?.output.routes?.length,2)
+  assert.equal('reasoning' in span?.output,false)
   assert.equal(trace?.spans.find((v:{kind:string})=>v.kind==='agent')?.input.sandboxId,null)
   await assert.rejects(submit(s.db, randomUUID(),'read','route:code'), /Invalid local model route/)
   assert.equal(await claim(s.db, 'C', 15_000), undefined)
@@ -671,24 +681,37 @@ test('stream · 迟订阅和重连用整段前缀接续，数据库游标只补�
     }
   }
   const emit=(chunk:string)=>s.bus.delta(id,job.epoch,chunk,1,1)
-  function checkFrame(event:string,chunk:string,replace:boolean) {
-    const prefix='event: delta\ndata: '
-    assert.ok(event.startsWith(prefix))
+  const emitThinking=(chunk:string)=>s.bus.thinking(id,job.epoch,chunk,1,1)
+  function checkFrame(event:string,chunk:string,replace:boolean,kind:'delta'|'thinking'='delta') {
+    const prefix=`event: ${kind}\ndata: `
+    assert.ok(event.startsWith(prefix), `expected ${kind}, got: ${event}`)
     assert.deepEqual(JSON.parse(event.slice(prefix.length)),{epoch:job.epoch,chunk,step:1,attempt:1,replace})
   }
+  emitThinking('思考')
   emit('首')
   emit('段')
   const first=await open(seq)
-  checkFrame(await first.next(),'首段',true)
+  checkFrame(await first.next(),'思考',true,'thinking')
+  checkFrame(await first.next(),'首段',true,'delta')
+  emitThinking('中')
+  checkFrame(await first.next(),'中',false,'thinking')
   emit('和')
-  checkFrame(await first.next(),'和',false)
+  checkFrame(await first.next(),'和',false,'delta')
   await first.close()
   emit('中段')
   const again=await open(seq)
-  checkFrame(await again.next(),'首段和中段',true)
+  checkFrame(await again.next(),'思考中',true,'thinking')
+  checkFrame(await again.next(),'首段和中段',true,'delta')
   emit('。')
-  checkFrame(await again.next(),'。',false)
+  checkFrame(await again.next(),'。',false,'delta')
   await again.close()
+  // Large thinking preview (>16 KiB write buffer) must not loop on drain or starve delta catch-up.
+  const bulkThought='思'.repeat(43_000)
+  emitThinking(bulkThought)
+  const large=await open(seq)
+  checkFrame(await large.next(),'思考中'+bulkThought,true,'thinking')
+  checkFrame(await large.next(),'首段和中段。',true,'delta')
+  await large.close()
   await release(s.db,job,'done','首段和中段。')
   const ended=await open(seq)
   const message=await ended.next()
@@ -696,7 +719,7 @@ test('stream · 迟订阅和重连用整段前缀接续，数据库游标只补�
   await ended.close()
   const run=await (await fetch(path)).json()
   assert.equal(run.answer,'首段和中段。')
-  assert.ok(run.events.every((e:{kind:string})=>e.kind!=='delta'))
+  assert.ok(run.events.every((e:{kind:string})=>e.kind!=='delta' && e.kind!=='thinking'))
 })
 
 test('partial-indexes · 活跃任务队列与租约扫描存在部分索引', async () => {

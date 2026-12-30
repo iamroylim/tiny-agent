@@ -42,7 +42,7 @@ test('OpenAI wire preserves request order and samples real SSE frames while forw
     choices: [], usage: { prompt_tokens: 8, completion_tokens: 10, total_tokens: 18, private: 'hidden' },
   }) + done))
   stream.close()
-  assert.deepEqual(await pending, { answer: '0123456789' })
+  assert.deepEqual(await pending, { answer: '0123456789', reasoning: { text: 'private', provider: 'openai', model: 'local/model' } })
   assert.equal(seen.join(''), '0123456789')
   assert.deepEqual(packets[1], {
     kind: 'response', provider: 'openai', model: 'local/model', http: 200, format: 'sse', omitted: 7,
@@ -97,7 +97,7 @@ test('Ollama wire samples NDJSON without changing sent fields or tool arguments'
       }
     },
   })
-  assert.deepEqual(await decide(context), { name: 'read_file', args: { path: 'sum.js' } })
+  assert.deepEqual(await decide(context), { name: 'read_file', args: { path: 'sum.js' }, reasoning: { text: 'private', provider: 'ollama', model: 'local' } })
   assert.deepEqual(deltas, ['checking'])
   assert.deepEqual(packets[1], {
     kind: 'response', provider: 'ollama', model: 'local', http: 200, format: 'ndjson', omitted: 0, frames,
@@ -118,7 +118,7 @@ test('both providers sample one allowlisted JSON frame when a stream request ret
     const decide = gateway(model, {
       delta() { assert.fail('unexpected JSON delta') }, async wire(packet) { packets.push(packet) }, usage() {},
     }, async () => Response.json(data))
-    assert.deepEqual(await decide(context), { answer: 'complete' })
+    assert.deepEqual(await decide(context), { answer: 'complete', reasoning: { text: 'private', provider, model: 'local' } })
     assert.deepEqual(packets[1], {
       kind: 'response', provider, model: 'local', http: 200, format: 'json', omitted: 0, frames: [frame],
     })
@@ -218,4 +218,92 @@ test('wire skips offline decisions and requests for internal context summaries',
   assert.deepEqual(await decide({ ...context, history }), { answer: 'complete' })
   assert.equal(requests, 2)
   assert.deepEqual(packets.map(packet => packet.kind), ['request', 'response'])
+})
+
+test('wire strips split <think> tags, unclosed blocks, and replayed interleaved reasoning across both providers', async () => {
+  const priorTurns = [{
+    id: 'run/1',
+    call: { name: 'read_file', args: { path: 'sum.js' } },
+    result: { status: 'ok' as const, text: 'sum' },
+    reasoning: { text: 'secret-replay-thought', provider: 'openai' as const, model: 'local' },
+  }]
+  // 1. OpenAI SSE split <think> + interleaved replay request stripping.
+  const openaiPackets: ModelWire[] = []
+  let sentOpenAI: Record<string, unknown> | undefined
+  const openaiSplit = gateway('openai:local', {
+    interleavedThinking: true,
+    async wire(packet) { openaiPackets.push(packet) },
+    delta() {}, usage() {},
+  }, async (_url, init) => {
+    sentOpenAI = JSON.parse(String(init?.body))
+    return sse(
+      event(choice({ content: ' <th' }))
+      + event(choice({ content: 'ink>secret-sse-thought</thi' }))
+      + event(choice({ content: 'nk>\nvisible-answer' }))
+      + event(choice({}, 'stop')) + done,
+    )
+  })
+  assert.deepEqual(await openaiSplit({ ...context, turns: priorTurns }), {
+    answer: 'visible-answer',
+    reasoning: { text: 'secret-sse-thought', provider: 'openai', model: 'local' },
+  })
+  assert.match(JSON.stringify(sentOpenAI), /secret-replay-thought/)
+  assert.doesNotMatch(JSON.stringify(openaiPackets), /secret-replay-thought|secret-sse-thought|<think>/)
+  assert.deepEqual(openaiPackets[1], {
+    kind: 'response', provider: 'openai', model: 'local', http: 200, format: 'sse', omitted: 0,
+    frames: [choice({ content: 'visible-answer' }), choice({}, 'stop'), '[DONE]'],
+  })
+
+  // 2. OpenAI & Ollama JSON fallback strip <think> tags before sampling, and unclosed blocks leak zero frames.
+  for (const spec of [
+    { model: 'openai:local', body: { choices: [{ finish_reason: 'stop', message: { content: '<think>secret-json</think>\nclean' } }] },
+      unclosed: { choices: [{ finish_reason: 'stop', message: { content: '<think>unclosed-secret' } }] } },
+    { model: 'local', body: { done: true, message: { content: '<think>secret-json</think>\nclean' } },
+      unclosed: { done: true, message: { content: '<think>unclosed-secret' } } },
+  ]) {
+    const okPackets: ModelWire[] = []
+    await gateway(spec.model, { async wire(p) { okPackets.push(p) }, usage() {} }, async () => Response.json(spec.body))(context)
+    assert.doesNotMatch(JSON.stringify(okPackets), /secret-json|<think>/)
+    assert.match(JSON.stringify(okPackets[1]), /clean/)
+
+    const failPackets: ModelWire[] = []
+    await assert.rejects(
+      gateway(spec.model, { async wire(p) { failPackets.push(p) }, usage() {} }, async () => Response.json(spec.unclosed))(context),
+      /not closed/,
+    )
+    assert.doesNotMatch(JSON.stringify(failPackets), /unclosed-secret|<think>/)
+    assert.deepEqual(failPackets[1]?.kind === 'response' ? failPackets[1].frames : null, [])
+  }
+
+  // 3. Ollama NDJSON split <think> + unclosed stream + interleaved replay request stripping.
+  const ollamaTurns = [{
+    ...priorTurns[0],
+    reasoning: { text: 'secret-ollama-replay', provider: 'ollama' as const, model: 'local' },
+  }]
+  const ollamaPackets: ModelWire[] = []
+  let sentOllama: Record<string, unknown> | undefined
+  const ollamaSplit = gateway('local', {
+    interleavedThinking: true,
+    async wire(p) { ollamaPackets.push(p) },
+    delta() {}, usage() {},
+  }, async (_url, init) => {
+    sentOllama = JSON.parse(String(init?.body))
+    return new Response([
+      { done: false, message: { content: '<th' } },
+      { done: false, message: { content: 'ink>secret-ndjson</think>\npublic' } },
+      { done: true, done_reason: 'stop', message: { content: '' } },
+    ].map(v => JSON.stringify(v)).join('\n') + '\n', { headers: { 'Content-Type': 'application/x-ndjson' } })
+  })
+  assert.deepEqual(await ollamaSplit({ ...context, turns: ollamaTurns }), {
+    answer: 'public',
+    reasoning: { text: 'secret-ndjson', provider: 'ollama', model: 'local' },
+  })
+  assert.match(JSON.stringify(sentOllama), /secret-ollama-replay/)
+  assert.doesNotMatch(JSON.stringify(ollamaPackets), /secret-ollama-replay|secret-ndjson|<think>/)
+
+  const unclosedSsePackets: ModelWire[] = []
+  await assert.rejects(gateway('openai:local', {
+    async wire(p) { unclosedSsePackets.push(p) }, delta() {}, usage() {},
+  }, async () => sse(event(choice({ content: '<think>unclosed-sse' })) + event(choice({}, 'stop')) + done))(context), /not closed/)
+  assert.doesNotMatch(JSON.stringify(unclosedSsePackets), /unclosed-sse|<think>/)
 })

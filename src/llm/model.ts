@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { modelTools } from '../core/tools.ts'
 import type { Call, Decide } from '../core/runtime.ts'
+import { buildReasoningBlock, createThinkSplitter, modelReasoningLimit, stripMessageReasoning, utf8Delta, type ThinkTagMode } from './reasoning.ts'
 
 // Wire guards are independent from the negotiated generation budget.
 export const modelTextLimit = 262_144
@@ -101,7 +102,9 @@ export async function requestModel(
       }
     },
   }
-  await emit({ kind: 'request', provider, model, body: JSON.parse(init.body) })
+  const requestBody = JSON.parse(init.body) as Record<string, unknown>
+  if (Array.isArray(requestBody.messages)) requestBody.messages = stripMessageReasoning(requestBody.messages)
+  await emit({ kind: 'request', provider, model, body: requestBody })
   init.signal?.throwIfAborted()
   const guard = createAttemptTimeout(init.signal ?? undefined, timeouts)
   let response: Response | undefined
@@ -127,7 +130,8 @@ const counts = z.object({
   eval_count: z.number().int().nonnegative().optional().catch(undefined),
 })
 const message = z.object({
-  content: z.string().max(modelTextLimit).optional(),
+  content: z.string().optional(),
+  thinking: z.string().optional(),
   tool_calls: z.array(z.object({ function: z.object({
     name: modelToolName,
     arguments: z.record(z.string(), z.unknown()),
@@ -193,29 +197,91 @@ async function* streamLines(res: Response, signal: AbortSignal, onChunk?: () => 
 }
 
 async function readOllamaStream(
-  res: Response, delta: (chunk: string) => void, signal: AbortSignal, sample?: (value: unknown) => void, onChunk?: () => void,
+  res: Response, delta: (chunk: string) => void, signal: AbortSignal,
+  sample?: (value: unknown) => void, onChunk?: () => void,
+  options?: { thinking?: (chunk: string) => void, thinkTagMode?: ThinkTagMode },
 ): Promise<z.infer<typeof response>> {
   let content = ''
+  let contentBytes = 0
+  let reasoning = ''
+  let reasoningBytes = 0
+  let sawNativeThinking = false
+  let frameAnswer = ''
+  let frameThought = ''
   const tool_calls: NonNullable<z.infer<typeof message>['tool_calls']> = []
+  const emitThinking = (chunk: string) => {
+    reasoningBytes += utf8Delta(reasoning, chunk)
+    if (reasoningBytes > modelReasoningLimit) throw new Error('Model reasoning too large.')
+    reasoning += chunk
+    options?.thinking?.(chunk)
+    signal.throwIfAborted()
+  }
+  const acceptAnswer = (chunk: string) => {
+    contentBytes += utf8Delta(content, chunk)
+    if (contentBytes > modelTextLimit) throw new Error('Model answer too large.')
+    content += chunk
+  }
+  const emitAnswer = (chunk: string) => {
+    delta(chunk)
+    signal.throwIfAborted()
+  }
+  const splitter = createThinkSplitter({
+    mode: options?.thinkTagMode,
+    hasNativeReasoning: () => sawNativeThinking,
+    onThinking(chunk) { frameThought += chunk },
+    onAnswer(chunk) { frameAnswer += chunk },
+  })
   for await (const line of streamLines(res, signal, onChunk)) {
     signal.throwIfAborted()
     if (!line.trim()) continue
     const parsed = frame.safeParse(parseModelJson(line))
     if (!parsed.success || (!parsed.data.message && !parsed.data.done)) throw new Error('Invalid Ollama stream frame.')
-    sample?.(parsed.data)
     const { message, done, done_reason, prompt_eval_count, eval_count } = parsed.data
     if (done_reason === 'length') throw new Error('Ollama response was incomplete.')
     if (message) {
-      content += message.content ?? ''
-      if (content.length > modelTextLimit) throw new Error('Model answer too large.')
       if (message.tool_calls) tool_calls.push(...message.tool_calls)
       if (tool_calls.length > 1) throw new Error('Expected at most one Ollama tool call.')
-      if (message.content) {
-        delta(message.content)
-        signal.throwIfAborted()
+      if (message.thinking) {
+        sawNativeThinking = true
+        emitThinking(message.thinking)
       }
     }
-    if (done) return { message: { content, tool_calls }, prompt_eval_count, eval_count }
+    frameAnswer = ''
+    frameThought = ''
+    const rawText = message?.content
+    if (rawText) splitter.push(rawText)
+    if (done) {
+      const { unclosed } = splitter.finish()
+      if (frameThought) emitThinking(frameThought)
+      if (unclosed) throw new Error('Model reasoning block was not closed.')
+    } else if (frameThought) {
+      emitThinking(frameThought)
+    }
+    if (frameAnswer) acceptAnswer(frameAnswer)
+    if (sample) {
+      let sampledMessage: Record<string, unknown> | undefined
+      if (message) {
+        const { thinking: _t, content: _c, ...restMessage } = message
+        const includeContent = frameAnswer.length > 0 || rawText === ''
+        const nextMsg = includeContent ? { ...restMessage, content: frameAnswer } : restMessage
+        if (Object.keys(nextMsg).length > 0 || done) sampledMessage = nextMsg
+      } else if (frameAnswer) {
+        sampledMessage = { content: frameAnswer }
+      }
+      const visible = Boolean(sampledMessage) || done || prompt_eval_count !== undefined || eval_count !== undefined
+      if (visible) {
+        const { message: _m, ...restFrame } = parsed.data
+        sample(sampledMessage ? { ...restFrame, message: sampledMessage } : restFrame)
+      }
+    }
+    if (frameAnswer) emitAnswer(frameAnswer)
+    if (done) {
+      return {
+        message: { content, ...(reasoning ? { thinking: reasoning } : {}), tool_calls },
+        prompt_eval_count,
+        eval_count,
+      }
+    }
   }
   throw new Error('Ollama stream ended before completion.')
 }
@@ -224,39 +290,75 @@ export function ollama(
   model: string, request: typeof fetch = fetch,
   usage?: (counts: { input: number | null, output: number | null }) => void,
   endpoint = 'http://127.0.0.1:11434/api/chat',
-  hooks: ContextHooks & { plain?: boolean, delta?: (chunk: string) => void, wire?: ModelWireHook, timeouts?: ModelTimeouts } = {},
+  hooks: ContextHooks & {
+    plain?: boolean, delta?: (chunk: string) => void, thinking?: (chunk: string) => void,
+    wire?: ModelWireHook, timeouts?: ModelTimeouts,
+    think?: boolean, interleavedThinking?: boolean, thinkTagMode?: ThinkTagMode,
+  } = {},
 ): Decide {
   return async context => {
-    const {plain,delta,signal,wire,timeouts} = hooks
-    const compiled = plain ? null : await compile(context,modelTools(context.enabledTools,context.project,!!context.personal),'ollama',hooks)
+    const {plain,delta,thinking,signal,wire,timeouts,think,interleavedThinking,thinkTagMode} = hooks
+    const compileHooks = interleavedThinking ? { ...hooks, reasoningReplay: { enabled: true, model } } : hooks
+    const compiled = plain ? null : await compile(context,modelTools(context.enabledTools,context.project,!!context.personal),'ollama',compileHooks)
     const messages = compiled?.messages ?? [{ role: 'user', content: context.task }]
     const options = compiled && { ...(model === 'qwen3:4b-instruct' ? {temperature:0.1} : {}), num_ctx:compiled.report.window,num_predict:compiled.report.outputReserve }
     signal?.throwIfAborted()
     const targetUrl = endpoint.endsWith('/api/chat') ? endpoint : new URL('/api/chat', endpoint).href
     return requestModel(request, targetUrl, {
       method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, messages, tools:compiled?.tools, options:options ?? undefined, stream: Boolean(delta) }), signal,
+      body: JSON.stringify({
+        model, messages, tools:compiled?.tools, options:options ?? undefined,
+        ...(think !== undefined ? { think } : {}),
+        stream: Boolean(delta),
+      }), signal,
     }, 'ollama', model, wire, async (res, sample, attemptSignal, onChunk) => {
       const activeSignal = attemptSignal ?? signal!
       if (!res.ok) throw new Error('Ollama HTTP ' + res.status)
       const ndjson = delta && res.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json'
       if (sample) sample.format = ndjson ? 'ndjson' : 'json'
-      const parsed = ndjson ? await readOllamaStream(res, delta, activeSignal, sample?.frame, onChunk)
+      const parsed = ndjson
+        ? await readOllamaStream(res, delta, activeSignal, sample?.frame, onChunk, { thinking, thinkTagMode })
         : response.safeParse(await readModelJson(res, activeSignal, onChunk)).data
       activeSignal.throwIfAborted()
       if (!parsed) throw new Error('Expected text or one structured Ollama tool call.')
-      if (!ndjson) sample?.frame(parsed)
-      const { message: { content = '', tool_calls }, prompt_eval_count, eval_count } = parsed
+      const { message: { content: rawContent = '', thinking: nativeThinking = '', tool_calls }, prompt_eval_count, eval_count } = parsed
+      let content = rawContent
+      let reasoningText = nativeThinking
+      if (!ndjson) {
+        if (!nativeThinking && rawContent) {
+          let splitAnswer = ''
+          let splitThought = ''
+          const splitter = createThinkSplitter({
+            mode: thinkTagMode,
+            hasNativeReasoning: () => false,
+            onThinking(chunk) { splitThought += chunk },
+            onAnswer(chunk) { splitAnswer += chunk },
+          })
+          splitter.push(rawContent)
+          const { unclosed } = splitter.finish()
+          if (unclosed) throw new Error('Model reasoning block was not closed.')
+          content = splitAnswer
+          reasoningText = splitThought
+        }
+        if (Buffer.byteLength(reasoningText, 'utf8') > modelReasoningLimit) throw new Error('Model reasoning too large.')
+        if (Buffer.byteLength(content, 'utf8') > modelTextLimit) throw new Error('Model answer too large.')
+        if (sample) {
+          const { thinking: _t, content: origContent, ...restMessage } = parsed.message
+          const sampledMessage = origContent === undefined ? restMessage : { ...restMessage, content }
+          sample.frame({ ...parsed, message: sampledMessage })
+        }
+      }
       if (prompt_eval_count !== undefined || eval_count !== undefined) {
         usage?.({ input: prompt_eval_count ?? null, output: eval_count ?? null })
       }
+      const reasoning = buildReasoningBlock(reasoningText, 'ollama', model)
       const tool = tool_calls?.[0]?.function
       if (tool) {
         if (JSON.stringify(tool.arguments).length > argumentLimit) throw new Error('Tool input too large.')
-        return { name: tool.name, args: tool.arguments }
+        return { name: tool.name, args: tool.arguments, ...(reasoning ? { reasoning } : {}) }
       }
       if (!content.trim()) throw new Error('Model returned an empty response.')
-      return { answer: content }
+      return { answer: content, ...(reasoning ? { reasoning } : {}) }
     }, timeouts)
   }
 }

@@ -98,7 +98,7 @@ test('OpenAI-compatible malformed and oversized responses fail without retries o
     [Response.json({ choices: [{ message: { tool_calls: [tool, tool] } }] }), /one structured/],
     [Response.json({ choices: [{ message: { tool_calls: [callWith('[]')] } }] }), /JSON object/],
     [Response.json({ choices: [{ message: { tool_calls: [callWith(' '.repeat(16_385))] } }] }), /one structured/],
-    [Response.json(answer('a'.repeat(262_145))), /one structured/],
+    [Response.json(answer('a'.repeat(262_145))), /too large/],
     [Response.json(answer(' ')), /empty response/],
     [Response.json({ choices: [{ ...answer('partial').choices[0], finish_reason: 'length' }] }), /incomplete/],
     [new Response('{bad json'), /one structured/],

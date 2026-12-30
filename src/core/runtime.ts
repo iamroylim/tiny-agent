@@ -2,10 +2,13 @@ import { randomUUID } from 'node:crypto'
 import type { Compaction, Message } from './context.ts'
 import type { ProjectGuidance } from '../domains/project/guidance.ts'
 import type { PersonalContext } from '../domains/personal/agent.ts'
+import type { ReasoningBlock } from '../llm/reasoning.ts'
 
+export type { ReasoningBlock }
 export type Call = { name: string, args: Record<string, unknown> }
+export type Decision = (Call | { answer: string }) & { reasoning?: ReasoningBlock }
 export type Result = { status: 'ok' | 'denied' | 'error' | 'interrupted', text: string, editDigest?: string }
-type Pending = { id: string, call: Call }
+type Pending = { id: string, call: Call, reasoning?: ReasoningBlock }
 export type Turn = Pending & { result: Result }
 export type Run = {
   id: string
@@ -17,12 +20,12 @@ export type Run = {
   compaction?: Compaction
   projectGuidance?: ProjectGuidance
   pending?: Pending
-  end?: { reason: 'done' | 'repeat' | 'stalled' | 'budget', answer: string }
+  end?: { reason: 'done' | 'repeat' | 'stalled' | 'budget', answer: string, reasoning?: ReasoningBlock }
 }
 export type Decide = (context: Pick<Run, 'task' | 'memory' | 'turns'> & {
   history?: Message[], sources?: {id:number,title:string,text:string}[], personal?: PersonalContext,
   project?: boolean, projectReferences?: string[], summary?: string, systemPrompt?: string, enabledTools?: string[]
-}) => Promise<Call | { answer: string }>
+}) => Promise<Decision>
 export type Execute = (call: Call) => Promise<Result>
 export type Event = {
   type: 'model' | 'tool' | 'stop'
@@ -71,8 +74,8 @@ export function progress(turns: Turn[]) {
 
 export async function runLoop(run: Run, decide: Decide, execute: Execute, journal: Journal,
   replayIsolated = false, limits:typeof defaultLimits & {returnDirect?:string[]} = defaultLimits) {
-  async function stop(reason: NonNullable<Run['end']>['reason'], answer: string, modelMs?: number) {
-    run.end = { reason, answer }
+  async function stop(reason: NonNullable<Run['end']>['reason'], answer: string, modelMs?: number, reasoning?: ReasoningBlock) {
+    run.end = { reason, answer, ...(reasoning ? { reasoning } : {}) }
     await journal.save(run)
     if (modelMs !== undefined) await journal.trace(run.id, { type: 'model', step: run.steps, status: 'answer', ms: modelMs })
     await journal.trace(run.id, { type: 'stop', step: run.steps, status: reason })
@@ -115,30 +118,34 @@ export async function runLoop(run: Run, decide: Decide, execute: Execute, journa
     let next: Awaited<ReturnType<Decide>>
     try {
       next = await decide({ task: run.task, memory: run.memory, summary: '',
-        turns: run.turns.map(({id,call,result}) => ({id,call,result:{status:result.status,text:result.text}})) })
+        turns: run.turns.map(({id,call,result,reasoning}) => ({
+          id, call, result:{status:result.status,text:result.text},
+          ...(reasoning ? { reasoning } : {}),
+        })) })
     } catch (error) {
       await journal.trace(run.id, { type: 'model', step: run.steps, status: 'error', ms: Date.now() - started })
       throw error
     }
     const ms = Date.now() - started
-    if ('answer' in next) return stop('done', next.answer, ms)
+    if ('answer' in next) return stop('done', next.answer, ms, next.reasoning)
 
+    const call: Call = { name: next.name, args: next.args }
     const prior = limits.repeatLimit - 1
     const last = run.turns.slice(-prior)
-    const candidate = signature(next)
+    const candidate = signature(call)
     const matches = last.map(t => signature(t.call) === candidate)
     const blocked = last.length === prior && matches.every(Boolean)
-    await journal.observe?.('compare',{ prior, matches, blocked, candidate, next, last:last.map(t=>({id:t.id,call:t.call})) })
+    await journal.observe?.('compare',{ prior, matches, blocked, candidate, next: call, last:last.map(t=>({id:t.id,call:t.call})) })
     if (blocked) {
       await journal.trace(run.id, { type: 'model', step: run.steps, status: 'repeat', ms })
       return stop('repeat', `Blocked identical consecutive call #${limits.repeatLimit}.`)
     }
-    run.pending = { id: run.id + '/' + run.steps, call: next }
+    run.pending = { id: run.id + '/' + run.steps, call, ...(next.reasoning ? { reasoning: next.reasoning } : {}) }
     await journal.save(run)
     await journal.trace(run.id, { type: 'model', step: run.steps, status: 'call', ms })
     await journal.observe?.('pending')
     const beforeTool = Date.now()
-    const result = await execute(next)
+    const result = await execute(call)
     await complete(run.pending, result, Date.now() - beforeTool)
   }
 }

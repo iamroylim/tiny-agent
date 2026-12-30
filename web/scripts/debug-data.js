@@ -11,7 +11,7 @@ export const phases={
   claim:['领取租约','worker','cloud/db',"await event(tx, job.id, 'claim'"],
   reserve:['预留决策步数','worker','runtime',"observe?.('reserve'"],
   recover:['从检查点接管调用','worker','runtime',"observe?.('recover'"],
-  context:['组装消息与工具','context','context','return {messages:messages(ctx,protocol)'],
+  context:['组装消息与工具','context','context','return {messages:messages(ctx,protocol,reasoningReplay)'],
   request:['发起模型请求','model','model','const res = await request('],
   response:['接收模型响应','llm','model',"await emit({ kind: 'response'"],
   compare:['比较工具签名','guard','runtime','if (blocked)'],

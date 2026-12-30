@@ -9,6 +9,10 @@ const candidates = z.array(z.strictObject({
   contextWindow: z.int().min(4096).max(1_048_576).optional(),
   maxOutputTokens: z.int().min(256).max(131_072).optional(),
   tokenizer:z.enum(['o200k_base','cl100k_base','utf8']).optional(),
+  reasoningEffort: z.enum(['low', 'medium', 'high']).optional(),
+  think: z.boolean().optional(),
+  interleavedThinking: z.boolean().optional(),
+  thinkTagMode: z.enum(['auto', 'off']).optional(),
 })).min(1).max(4).refine(list => new Set(list.map(c => c.model)).size === list.length)
 
 export type Route = z.infer<typeof candidates>
