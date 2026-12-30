@@ -78,7 +78,7 @@ const malicious = '<img src=x onerror=boom()>'
 const lease = {epoch:2,worker:malicious,outcome:'running',started_at:timestamp,ended_at:null}
 const data = {
   run:{id,model:'test-model',task:'say hello',status:'running',epoch:2}, observedAt:timestamp, database:'pglite',
-  dispatches:[{step:1,context:'pg',outcome:'call',cached:0},{step:2,context:'object',outcome:'answer',cached:98}],
+  dispatches:[{step:1,context:'pg',outcome:'call',cached:0,reasoning:0},{step:2,context:'object',outcome:'answer',cached:98,reasoning:34}],
   messages:[{role:'user',text:'submitted '+malicious}],
   worker:{current:lease,leaseUntil:timestamp,attempts:[lease,{...lease,epoch:1,outcome:'expired'}]},
   sandbox:{id:'sandbox-1',epoch:2,boundAt:timestamp,closedAt:null,status:'bound'},
@@ -122,6 +122,7 @@ test('flow keeps seven ordered tabs, separates message sources and polls once af
     assert.match(detail.slot('messages').innerHTML,/submitted &lt;img/)
     assert.match(detail.slot('step-detail').innerHTML,/compiled &lt;img/)
     assert.match(detail.slot('step-detail').innerHTML,/缓存命中 98 Token/)
+    assert.match(detail.slot('step-detail').innerHTML,/思考 34 Token/)
     assert.match(detail.slot('step-detail').innerHTML,/9001/)
     assert.doesNotMatch(detail.slot('step-detail').innerHTML,/tool-secret|nested-secret|123456|<img|submitted/)
     const step = detail.slot('step')
@@ -131,6 +132,7 @@ test('flow keeps seven ordered tabs, separates message sources and polls once af
     await setImmediate()
     assert.match(detail.slot('step-detail').innerHTML,/first request/)
     assert.match(detail.slot('step-detail').innerHTML,/缓存命中 0 Token/)
+    assert.match(detail.slot('step-detail').innerHTML,/思考 0 Token/)
 
     buttons[1].onclick!()
     assert.match(detail.slot('worker').innerHTML,/租约截止/)

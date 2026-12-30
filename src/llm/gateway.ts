@@ -5,27 +5,35 @@ import { Readable } from 'node:stream'
 import { z } from 'zod'
 import { argumentLimit, modelTextLimit, modelToolName, offline, ollama, parseModelJson, readModelJson,
   requestModel, type ModelTimeouts, type ModelWireHook } from './model.ts'
-import { extractCachedTokens, openAIUsage, readOpenAIStream } from './openai-stream.ts'
+import { extractCachedTokens, extractReasoningTokens, openAIUsage, readOpenAIStream } from './openai-stream.ts'
+import { buildReasoningBlock, createThinkSplitter, modelReasoningLimit, type ReasoningEffort, type ThinkTagMode } from './reasoning.ts'
 import type { Decide } from '../core/runtime.ts'
 import { routed, type Route, type Routing } from './router.ts'
 import { compile, contextDefaults, type ContextHooks, type ContextPolicy } from '../core/context.ts'
 import { modelTools } from '../core/tools.ts'
 import { personalExample } from '../domains/personal/agent.ts'
 
-export type Usage = { input: number | null, output: number | null, cached?: number }
+export type Usage = { input: number | null, output: number | null, cached?: number, reasoning?: number }
 
 type Hooks = Routing & ContextHooks & {
   usage: (counts: Usage) => void
   delta?: (chunk: string) => void
+  thinking?: (chunk: string) => void
   wire?: ModelWireHook
   timeouts?: ModelTimeouts
+  reasoningEffort?: ReasoningEffort
+  think?: boolean
+  interleavedThinking?: boolean
+  thinkTagMode?: ThinkTagMode
 }
 
 const completion = z.object({
   choices: z.tuple([z.object({
     finish_reason: z.string().nullish(),
     message: z.object({
-      content: z.string().max(modelTextLimit).nullish(),
+      content: z.string().nullish(),
+      reasoning_content: z.string().nullish(),
+      reasoning: z.string().nullish(),
       tool_calls: z.array(z.object({
         id: z.string().min(1).max(256),
         type: z.literal('function'),
@@ -195,9 +203,17 @@ export function gateway(model: string, hooks: Hooks, request: typeof fetch = fet
     hooks = { ...hooks, policy:targetPolicy(hooks.policy,{model,tools:true,contextWindow:16384,maxOutputTokens:4096}) }
   }
   if (model.startsWith('route:')) {
-    return routed(hooks,transport,(target,signal,send)=>gateway(target,{
-      ...hooks,signal,policy:targetPolicy(hooks.policy,hooks.route?.find(c=>c.model===target)),
-    },send))
+    return routed(hooks,transport,(target,signal,send)=>{
+      const candidate = hooks.route?.find(c=>c.model===target)
+      return gateway(target,{
+        ...hooks, signal,
+        policy: targetPolicy(hooks.policy, candidate),
+        reasoningEffort: candidate?.reasoningEffort ?? hooks.reasoningEffort,
+        think: candidate?.think ?? hooks.think,
+        interleavedThinking: candidate?.interleavedThinking ?? hooks.interleavedThinking,
+        thinkTagMode: candidate?.thinkTagMode ?? hooks.thinkTagMode,
+      },send)
+    })
   }
   if (model === 'offline') return async context => {
     hooks.signal?.throwIfAborted()
@@ -235,9 +251,12 @@ export function gateway(model: string, hooks: Hooks, request: typeof fetch = fet
     const url = openaiEndpoint(process.env.OPENAI_BASE_URL ?? 'http://127.0.0.1:1234')
     const apiKey = process.env.OPENAI_API_KEY?.trim()
     const tools = hooks.plain ? undefined : modelTools(context.enabledTools,context.project,!!context.personal)
-    const compiled = hooks.plain ? null : await compile(context,tools,'openai',hooks)
+    const compileHooks = hooks.interleavedThinking ? { ...hooks, reasoningReplay: { enabled: true, model: modelId } } : hooks
+    const compiled = hooks.plain ? null : await compile(context,tools,'openai',compileHooks)
     const messages = compiled?.messages ?? [{role:'user',content:context.task}]
-    const { delta, wire, timeouts } = hooks
+    const { delta, thinking, wire, timeouts, reasoningEffort, thinkTagMode } = hooks
+    const maxOutput = compiled?.report.outputReserve
+    const useCompletionTokens = Boolean(reasoningEffort) || /^(?:openai\/)?(?:o[134](?:$|[-.])|gpt-5(?:$|[-.]))/i.test(modelId)
     hooks.signal?.throwIfAborted()
     return requestModel(transport, url, {
       method: 'POST', redirect: 'error',
@@ -246,7 +265,9 @@ export function gateway(model: string, hooks: Hooks, request: typeof fetch = fet
         ...(apiKey ? { Authorization: 'Bearer ' + apiKey } : {}),
         ...(delta ? { Accept: 'text/event-stream, application/json' } : {}),
       },
-      body: JSON.stringify({ model: modelId, messages, tools, max_tokens:compiled?.report.outputReserve,
+      body: JSON.stringify({ model: modelId, messages, tools,
+        ...(maxOutput !== undefined ? (useCompletionTokens ? { max_completion_tokens: maxOutput } : { max_tokens: maxOutput }) : {}),
+        ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
         parallel_tool_calls: tools ? false : undefined, stream: Boolean(delta),
         stream_options: delta ? { include_usage: true } : undefined }), signal: hooks.signal,
     }, 'openai', modelId, wire, async (res, sample, attemptSignal, onChunk) => {
@@ -256,31 +277,65 @@ export function gateway(model: string, hooks: Hooks, request: typeof fetch = fet
       const contentType = res.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
       const sse = delta && contentType === 'text/event-stream'
       if (sample) sample.format = sse ? 'sse' : 'json'
-      const data = sse ? await readOpenAIStream(res, delta, activeSignal, sample?.frame, onChunk) : await readModelJson(res, activeSignal, onChunk)
+      const data = sse
+        ? await readOpenAIStream(res, delta, activeSignal, sample?.frame, onChunk, { thinking, thinkTagMode })
+        : await readModelJson(res, activeSignal, onChunk)
       const parsed = completion.safeParse(data)
       activeSignal.throwIfAborted()
       if (!parsed.success) throw new Error('Expected text or one structured OpenAI-compatible tool call.')
-      if (!sse) sample?.frame(parsed.data)
       const { choices: [{ message, finish_reason }], usage } = parsed.data
       if (finish_reason === 'length' || finish_reason === 'content_filter') {
         throw new Error('OpenAI-compatible response was incomplete.')
       }
+      let content = message.content ?? ''
+      let reasoningText = message.reasoning_content || message.reasoning || ''
+      if (!sse) {
+        if (!reasoningText && content) {
+          let splitAnswer = ''
+          let splitThought = ''
+          const splitter = createThinkSplitter({
+            mode: thinkTagMode,
+            hasNativeReasoning: () => false,
+            onThinking(chunk) { splitThought += chunk },
+            onAnswer(chunk) { splitAnswer += chunk },
+          })
+          splitter.push(content)
+          const { unclosed } = splitter.finish()
+          if (unclosed) throw new Error('Model reasoning block was not closed.')
+          content = splitAnswer
+          reasoningText = splitThought
+        }
+        if (Buffer.byteLength(reasoningText, 'utf8') > modelReasoningLimit) throw new Error('Model reasoning too large.')
+        if (Buffer.byteLength(content, 'utf8') > modelTextLimit) throw new Error('Model answer too large.')
+        if (sample) {
+          const [{ message: rawMsg, ...restChoice }] = parsed.data.choices
+          const { reasoning_content: _rc, reasoning: _r, content: rawContent, ...allowMsg } = rawMsg
+          const sampledMsg = rawContent === undefined ? allowMsg
+            : rawContent === null ? { ...allowMsg, content: null }
+            : { ...allowMsg, content }
+          sample.frame({ ...parsed.data, choices: [{ ...restChoice, message: sampledMsg }] })
+        }
+      }
+      const reasoning = buildReasoningBlock(reasoningText, 'openai', modelId)
       const tool = message.tool_calls?.[0]?.function
       let decision: Awaited<ReturnType<Decide>>
       if (tool) {
         const args = argumentsObject.safeParse(parseModelJson(tool.arguments))
         if (!args.success) throw new Error('Expected a JSON object for OpenAI-compatible tool arguments.')
-        decision = { name: tool.name, args: args.data }
+        decision = { name: tool.name, args: args.data, ...(reasoning ? { reasoning } : {}) }
       } else {
-        if (finish_reason === 'tool_calls' || !message.content?.trim()) throw new Error('Model returned an empty response.')
-        decision = { answer: message.content }
+        if (finish_reason === 'tool_calls' || !content.trim()) throw new Error('Model returned an empty response.')
+        decision = { answer: content, ...(reasoning ? { reasoning } : {}) }
       }
       const cached = extractCachedTokens(usage)
-      if (usage?.prompt_tokens !== undefined || usage?.completion_tokens !== undefined || cached !== undefined) {
+      const reasoningTokens = extractReasoningTokens(usage)
+      if (usage?.prompt_tokens !== undefined || usage?.completion_tokens !== undefined
+          || cached !== undefined || reasoningTokens !== undefined) {
         hooks.usage({
           input: usage?.prompt_tokens ?? null,
           output: usage?.completion_tokens ?? null,
           ...(cached !== undefined ? { cached } : {}),
+          ...(reasoningTokens !== undefined ? { reasoning: reasoningTokens } : {}),
         })
       }
       return decision

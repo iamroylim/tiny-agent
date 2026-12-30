@@ -111,7 +111,9 @@ function select(id) {
   $('telemetry').open = false
   put('action-note','')
   put('submit-note','')
-  $('delta').textContent = ''; $('live-reply').hidden = $('delta').hidden = true;
+  $('delta').textContent = ''; $('thinking-delta').textContent = ''; $('thinking-body').textContent = '';
+  $('live-reply').hidden = $('delta').hidden = $('thinking-live').hidden = $('thinking-final').hidden = true;
+  $('thinking-live').open = $('thinking-final').open = false;
   current = id ? { id, path:`/runs/${encodeURIComponent(id)}` } : null;
   for (const row of $('runs').querySelectorAll('.run')) row.setAttribute('aria-current', String(row.dataset.id === id));
   for (const key of ['detail', 'evidence', 'trace', 'inspector']) $(key).hidden = true;
@@ -170,7 +172,13 @@ function receipts(view) {
 }
 
 function showAnswer(view) {
-  const {answer:raw, mode, personal} = view.run
+  const {answer:raw, reasoning, mode, personal} = view.run
+  const thought = reasoning?.text ?? ''
+  $('thinking-final').hidden = !thought
+  if (thought && view.finalThought !== thought) {
+    view.finalThought = thought
+    $('thinking-body').textContent = thought
+  }
   const answer = mode==='personal' ? personalUI.personalAnswer(personal?.input?.kind,raw) : raw
   $('answer').hidden = !answer
   if (!answer || view.answer === answer) return
@@ -260,25 +268,51 @@ function schedule(view, delay) {
   view.timer = setTimeout(() => { view.timer = null; void refresh(view); }, delay);
 }
 function paintReply(view) {
-  const {run,delta} = view
+  const {run,delta,thinking} = view
   const box = $('delta')
-  if (delta && (delta.epoch < run.epoch || (delta.epoch===run.epoch &&
-      (delta.step < run.steps || run.status!=='running')) || terminal(run))) view.delta = null
-  const active = view.delta && run.status==='running' && view.delta.epoch===run.epoch
-  $('live-reply').hidden = box.hidden = !active
+  const thoughtBox = $('thinking-live')
+  const thoughtPre = $('thinking-delta')
+  const stale = frame => frame && (frame.epoch < run.epoch || (frame.epoch===run.epoch &&
+      (frame.step < run.steps || run.status!=='running')) || terminal(run))
+  if (stale(delta)) view.delta = null
+  if (stale(thinking)) view.thinking = null
+  const activeDelta = view.delta && run.status==='running' && view.delta.epoch===run.epoch
+  const activeThought = view.thinking && run.status==='running' && view.thinking.epoch===run.epoch
+  const active = !!(activeDelta || activeThought)
+  $('live-reply').hidden = !active
+  box.hidden = !activeDelta
+  thoughtBox.hidden = !activeThought
   $('stop-stream').disabled = !!view.acting
-  $('responding').hidden = run.status!=='running' || !!active || run.model==='offline'
-  if (!active) { box.textContent=''; return }
-  if (box.firstChild!==delta.node) box.replaceChildren(delta.node)
+  $('responding').hidden = run.status!=='running' || active || run.model==='offline'
+  if (active && !view.polling) put('stream-status', activeDelta ? 'Tiny Agent · 流式输出中' : 'Tiny Agent · 思考中')
+  if (!activeThought) { thoughtPre.textContent=''; thoughtBox.open = false }
+  else {
+    if (thoughtPre.firstChild!==view.thinking.node) thoughtPre.replaceChildren(view.thinking.node)
+    if (!activeDelta && !view.thinkingToggled) thoughtBox.open = true
+    else if (activeDelta && !view.thinkingCollapsedOnce) { view.thinkingCollapsedOnce = true; thoughtBox.open = false }
+  }
+  if (!activeDelta) { box.textContent=''; return }
+  if (box.firstChild!==view.delta.node) box.replaceChildren(view.delta.node)
 }
 
-function appendDelta(view,{epoch,chunk,step,attempt,replace}) {
-  const {run,delta} = view
+function appendStream(view, channel, {epoch,chunk,step,attempt,replace}) {
+  const {run} = view
+  const currentFrame = view[channel]
+  const sibling = channel === 'thinking' ? 'delta' : 'thinking'
   if (terminal(run) || epoch<run.epoch || (epoch===run.epoch && (step<run.steps || run.status!=='running'))) return
-  const order = delta ? epoch-delta.epoch || step-delta.step || attempt-delta.attempt : 1
+  const cmp = (a, b) => a.epoch-b.epoch || a.step-b.step || a.attempt-b.attempt
+  const incoming = {epoch,step,attempt}
+  if (view.streamOrder && cmp(incoming, view.streamOrder) < 0) return
+  const order = currentFrame ? cmp(incoming, currentFrame) : 1
   if (order<0) return
-  if (order>0) view.delta = {epoch,step,attempt,node:document.createTextNode('')}
-  const text = view.delta.node
+  if (!view.streamOrder || cmp(incoming, view.streamOrder) > 0) view.streamOrder = incoming
+  if (order>0) {
+    view[channel] = {epoch,step,attempt,node:document.createTextNode('')}
+    const other = view[sibling]
+    if (other && cmp(incoming, other) > 0) view[sibling] = null
+    if (channel === 'thinking') { view.thinkingToggled = false; view.thinkingCollapsedOnce = false }
+  }
+  const text = view[channel].node
   if (replace) text.data=chunk
   else text.appendData(chunk)
   // A claim and its first token can arrive before the status request finishes.
@@ -289,8 +323,9 @@ function appendDelta(view,{epoch,chunk,step,attempt,replace}) {
   paintReply(view)
   if (!view.paint) view.paint=requestAnimationFrame(()=>{
     view.paint=null
-    if (view!==current || $('delta').hidden) return
-    const bottom=$('delta').getBoundingClientRect().bottom
+    const target = !$('delta').hidden ? $('delta') : $('thinking-live')
+    if (view!==current || target.hidden) return
+    const bottom=target.getBoundingClientRect().bottom
     if (bottom>innerHeight-36 && bottom<innerHeight+72) window.scrollBy(0,bottom-innerHeight+36)
   })
 }
@@ -301,12 +336,15 @@ function stream(view) {
   source.onopen = () => {
     if (view.stream!==source) return
     view.polling=false
-    put('stream-status','Tiny Agent · 流式输出中')
+    put('stream-status', view.delta ? 'Tiny Agent · 流式输出中' : view.thinking ? 'Tiny Agent · 思考中' : 'Tiny Agent · 流式输出中')
     put('transport','事件流已连接')
     schedule(view,0)
   }
   source.addEventListener('delta',event=>{
-    if (view===current && view.stream===source) appendDelta(view,JSON.parse(event.data))
+    if (view===current && view.stream===source) appendStream(view,'delta',JSON.parse(event.data))
+  })
+  source.addEventListener('thinking',event=>{
+    if (view===current && view.stream===source) appendStream(view,'thinking',JSON.parse(event.data))
   })
   source.onmessage = () => { if (view.stream===source) schedule(view,80) }
   source.onerror = () => {
@@ -423,6 +461,9 @@ $('create').onsubmit = async event => {
     }
   } finally { submitting = false; updateCreate(); }
 };
+$('thinking-live').querySelector('summary').onclick = () => {
+  if (current) current.thinkingToggled = true
+}
 $('fresh').onclick = () => {
   if (location.hash==='#runs') select(null)
   else location.hash='runs'

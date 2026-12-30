@@ -106,6 +106,7 @@ ALTER TABLE tiny_attempts ADD COLUMN IF NOT EXISTS sandbox_closed_at timestamptz
 CREATE UNIQUE INDEX IF NOT EXISTS tiny_sandbox_ids ON tiny_attempts(sandbox_id) WHERE sandbox_id IS NOT NULL;
 ALTER TABLE tiny_dispatches ADD COLUMN IF NOT EXISTS routes jsonb NOT NULL DEFAULT '[]';
 ALTER TABLE tiny_dispatches ADD COLUMN IF NOT EXISTS cached_tokens int;
+ALTER TABLE tiny_dispatches ADD COLUMN IF NOT EXISTS reasoning_tokens int;
 CREATE TABLE IF NOT EXISTS tiny_spans (
   trace_id uuid NOT NULL,
   id text NOT NULL,

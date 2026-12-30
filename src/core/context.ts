@@ -20,6 +20,7 @@ export const policySchema = z.strictObject({
 export type ContextPolicy = z.infer<typeof policySchema>
 type Context = Parameters<Decide>[0]
 type Protocol = 'openai' | 'ollama'
+export type ReasoningReplay = { enabled: boolean, model: string }
 export type Message = {id:string,task:string,answer:string}
 export class ContextOverflow extends Error { name = 'ContextOverflow' }
 
@@ -50,20 +51,29 @@ export function promptMessages({task,memory,summary,systemPrompt,history,sources
   ]
 }
 
-function pair({call,result}: Turn, index: number, protocol: Protocol): {role:string,content:string|null,[key:string]:unknown}[] {
+function replayableReasoning(turn: Turn, protocol: Protocol, replay?: ReasoningReplay): string | undefined {
+  if (!replay?.enabled || !turn.reasoning?.text) return undefined
+  // Only replay reasoning within the same user turn and to the exact same provider + model.
+  if (turn.reasoning.provider !== protocol || turn.reasoning.model !== replay.model) return undefined
+  return turn.reasoning.text
+}
+
+function pair(turn: Turn, index: number, protocol: Protocol, replay?: ReasoningReplay): {role:string,content:string|null,[key:string]:unknown}[] {
+  const { call, result } = turn
   const content = JSON.stringify({status:result.status,text:result.text})
   const id = 'call_' + index
+  const thought = replayableReasoning(turn, protocol, replay)
   return protocol === 'ollama' ? [
-    {role:'assistant',content:'',tool_calls:[{function:{name:call.name, arguments:call.args}}]},
+    {role:'assistant',content:'',...(thought ? {thinking:thought} : {}),tool_calls:[{function:{name:call.name, arguments:call.args}}]},
     {role:'tool',tool_name:call.name,content},
   ] : [
-    {role:'assistant',content:null,tool_calls:[{id,type:'function',function:{ name:call.name, arguments:JSON.stringify(call.args) }}]},
+    {role:'assistant',content:null,...(thought ? {reasoning_content:thought} : {}),tool_calls:[{id,type:'function',function:{ name:call.name, arguments:JSON.stringify(call.args) }}]},
     {role:'tool',tool_call_id:id,content},
   ]
 }
 
-function messages(ctx: Context, protocol: Protocol) {
-  return [...promptMessages(ctx), ...ctx.turns.flatMap((turn,i) => pair(turn,i,protocol))]
+function messages(ctx: Context, protocol: Protocol, replay?: ReasoningReplay) {
+  return [...promptMessages(ctx), ...ctx.turns.flatMap((turn,i) => pair(turn,i,protocol,replay))]
 }
 
 function excerpt(s: string, budget: number, count: (s:string)=>number) {
@@ -110,20 +120,24 @@ function priority(t:Turn) {
 
 // Account for the adapter's actual serialized messages and schemas. The server's chat
 // template can differ, so leave a safety margin and record provider usage separately.
-export function prepareContext(input: Context, tools: unknown, protocol: Protocol, policy: ContextPolicy = contextDefaults) {
+export function prepareContext(input: Context, tools: unknown, protocol: Protocol,
+  policy: ContextPolicy = contextDefaults, reasoningReplay?: ReasoningReplay) {
   const p = policySchema.parse(policy)
   const count = counter(p.tokenizer)
   const limit = p.window - p.outputReserve - p.safetyMargin
   const trigger = Math.floor(limit * p.triggerPercent / 100)
-  const cost = (ctx:Context) => count(JSON.stringify({messages:messages(ctx,protocol),tools}))
+  const cost = (ctx:Context) => count(JSON.stringify({messages:messages(ctx,protocol,reasoningReplay),tools}))
   const history = input.history ?? []
-  const turns = input.turns.map(({id,call,result}) => ({id,call,result:{status:result.status,text:result.text}}))
+  const turns: Turn[] = input.turns.map(({id,call,result,reasoning}) => ({
+    id, call, result:{status:result.status,text:result.text},
+    ...(reasoning ? { reasoning: { ...reasoning } } : {}),
+  }))
   const sources = input.sources ?? []
   const ctx = {...input, history, turns, sources, summary:input.summary ?? ''}
   const before = cost(ctx)
   const fixed = cost({...ctx,history:[],turns:[],sources:[],projectReferences:[]})
   if (fixed > limit) throw new ContextOverflow('System, current request and tool schemas exceed the input budget.')
-  let pruned = 0, historyCut = 0, toolCut = 0
+  let pruned = 0, reasoningPruned = 0, historyCut = 0, toolCut = 0
   let strategy = 'full'
   let current = before
   const references = input.projectReferences ?? []
@@ -139,6 +153,16 @@ export function prepareContext(input: Context, tools: unknown, protocol: Protoco
         ctx.projectReferences.push(content)
         current = size
       }
+    }
+  }
+  if (current > trigger) {
+    // Sacrifice older tool-turn reasoning before trimming RAG sources or tool receipts.
+    for (let i = 0; i < turns.length && current > trigger; i++) {
+      if (!replayableReasoning(turns[i], protocol, reasoningReplay)) continue
+      delete turns[i].reasoning
+      reasoningPruned++
+      strategy = 'prune'
+      current = cost(ctx)
     }
   }
   if (current > trigger) {
@@ -158,14 +182,14 @@ export function prepareContext(input: Context, tools: unknown, protocol: Protoco
     let used = 0
     for (let i = turns.length-1; i >= 0; i--) {
       const turn = turns[i]
-      let n = count(JSON.stringify(pair(turn,i,protocol)))+2
+      let n = count(JSON.stringify(pair(turn,i,protocol,reasoningReplay)))+2
       if (i === turns.length-1 && n > tail) {
         const text = turn.result.text
-        const empty = count(JSON.stringify(pair({...turn,result:{...turn.result,text:''}},i,protocol)))+4
+        const empty = count(JSON.stringify(pair({...turn,result:{...turn.result,text:''}},i,protocol,reasoningReplay)))+4
         if (empty > free) throw new ContextOverflow('Latest tool arguments exceed the available input budget.')
         const available = Math.max(32,tail-empty)
         turn.result.text = excerpt(text,available,s => count(JSON.stringify(JSON.stringify(s))))
-        n = count(JSON.stringify(pair(turn,i,protocol)))+2
+        n = count(JSON.stringify(pair(turn,i,protocol,reasoningReplay)))+2
         if (turn.result.text !== text) { pruned++; strategy = 'prune' }
       }
       if (used + n > tail && i !== turns.length-1) {
@@ -210,13 +234,14 @@ export function prepareContext(input: Context, tools: unknown, protocol: Protoco
   const after = cost(ctx)
   if (after > limit) throw new ContextOverflow('Input budget exceeded.')
   const report = { ...p,protocol,limit,trigger,before,after,fixed,strategy,pruned,
+    ...(reasoningPruned ? { reasoningPruned } : {}),
     summarySource:ctx.summary ? 'extract' : 'none', summaryUsage:undefined as SummaryUsage | undefined,
     schemaTokens:tools ? count(JSON.stringify(tools)) : 0,
     summaryTokensUsed:count(ctx.summary), historyKept:ctx.history.length, historyCut,
     toolsKept:ctx.turns.length, toolCut, sourcesKept:ctx.sources.length, sourcesCut:sources.length-ctx.sources.length,
     projectReferencesKept:ctx.projectReferences?.length ?? 0,
     projectReferencesCut:references.length - (ctx.projectReferences?.length ?? 0) }
-  return {messages:messages(ctx,protocol), tools, report, context:ctx}
+  return {messages:messages(ctx,protocol,reasoningReplay), tools, report, context:ctx}
 }
 
 export type Prepared = ReturnType<typeof prepareContext>
@@ -235,6 +260,7 @@ export type ContextHooks = {
   summarize?:Summarize
   signal?:AbortSignal
   compaction?:Compaction
+  reasoningReplay?:ReasoningReplay
 }
 
 // A saved prefix belongs to one immutable Run branch. Reuse it across steps and lease
@@ -246,7 +272,7 @@ export async function compile(input: Context, tools:unknown, protocol:Protocol, 
   const prior = cached && cached.profile===profile && cached.summary && cached.history<=history.length && cached.tools<=input.turns.length
     ? cached : undefined
   const active = prior ? {...input,history:history.slice(prior.history),turns:input.turns.slice(prior.tools),summary:prior.summary} : input
-  const out = prepareContext(active,tools,protocol,hooks.policy)
+  const out = prepareContext(active,tools,protocol,hooks.policy,hooks.reasoningReplay)
   const {report,context} = out
   if (prior) {
     report.historyCut += prior.history
@@ -260,7 +286,7 @@ export async function compile(input: Context, tools:unknown, protocol:Protocol, 
       const count = counter(p.tokenizer)
       const source = JSON.stringify({previous:prior?.summary,
         exchanges:history.slice(prior?.history ?? 0,report.historyCut),
-        results:input.turns.slice(prior?.tools ?? 0,report.toolCut)})
+        results:input.turns.slice(prior?.tools ?? 0,report.toolCut).map(({id,call,result})=>({id,call,result}))})
       report.summarySource = 'fallback'
       try {
         // The summary is a separate, bounded request. The nested gateway preflights its
@@ -270,7 +296,7 @@ export async function compile(input: Context, tools:unknown, protocol:Protocol, 
           hooks.signal?.throwIfAborted()
           report.summaryUsage = usage
           const tokens = count(text)
-          const candidate = messages({...context,summary:text},protocol)
+          const candidate = messages({...context,summary:text},protocol,hooks.reasoningReplay)
           const after = count(JSON.stringify({messages:candidate,tools}))
           if (text.trim() && tokens<=p.summaryTokens && after<=report.limit) {
             out.messages = candidate

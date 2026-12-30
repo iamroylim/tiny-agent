@@ -68,26 +68,46 @@ function follow({ db, bus }: Services, res: ServerResponse, job: Pick<Job,'id'|'
     } catch { res.end() } finally { busy = false }
   }
   const off = bus.listen(run => { if (run === id) void flush() })
-  let behind = false
-  function send(frame:{epoch:number,step:number,attempt:number,chunk:string},replace=false) {
+  let behindDelta = false
+  let behindThinking = false
+  let preferDelta = false
+  function send(eventName:'delta'|'thinking', frame:{epoch:number,step:number,attempt:number,chunk:string}, replace=false) {
     if (res.destroyed || frame.epoch < job.epoch ||
         (frame.epoch === job.epoch && (job.status!=='running' || frame.step < job.steps))) return
-    if (res.writableNeedDrain) { behind=true; return }
-    res.write('event: delta\ndata: '+JSON.stringify({...frame,replace})+'\n\n')
+    if (res.writableNeedDrain) {
+      if (eventName === 'thinking') behindThinking = true
+      else behindDelta = true
+      return
+    }
+    const ok = res.write('event: '+eventName+'\ndata: '+JSON.stringify({...frame,replace})+'\n\n')
+    if (!ok) preferDelta = eventName === 'thinking'
   }
-  function catchUp() {
-    behind=false
-    const prefix=bus.preview(id)
-    if (prefix) send(prefix,true)
+  function flushChannel(eventName:'delta'|'thinking') {
+    if (eventName === 'thinking') {
+      behindThinking = false
+      const thought = bus.previewThinking(id)
+      if (thought) send('thinking',thought,true)
+    } else {
+      behindDelta = false
+      const prefix = bus.preview(id)
+      if (prefix) send('delta',prefix,true)
+    }
+  }
+  function catchUp(wantThinking:boolean, wantDelta:boolean) {
+    const order: ('delta'|'thinking')[] = preferDelta ? ['delta','thinking'] : ['thinking','delta']
+    for (const ch of order) if (ch === 'thinking' ? wantThinking : wantDelta) flushChannel(ch)
   }
   const offDelta = bus.onDelta(id,(epoch,chunk,step,attempt,gap)=>{
-    if (!gap) send({epoch,chunk,step,attempt})
+    if (!gap && !behindDelta) send('delta',{epoch,chunk,step,attempt})
   })
-  res.on('drain',()=>{if (behind) catchUp()})
-  catchUp()
+  const offThinking = bus.onThinking(id,(epoch,chunk,step,attempt,gap)=>{
+    if (!gap && !behindThinking) send('thinking',{epoch,chunk,step,attempt})
+  })
+  res.on('drain',()=>{ if (behindThinking || behindDelta) catchUp(behindThinking, behindDelta) })
+  catchUp(true, true)
   const timer = setInterval(flush, 1500)
   const ping = setInterval(() => res.write(': alive\n\n'), 15000)
-  res.once('close', () => { off(); offDelta(); clearInterval(timer); clearInterval(ping) })
+  res.once('close', () => { off(); offDelta(); offThinking(); clearInterval(timer); clearInterval(ping) })
   void flush()
 }
 
@@ -214,20 +234,25 @@ export function control(services: Services, model: string) {
       if (get && detail) {
         const id = z.uuid().parse(detail[1])
         const step = z.coerce.number().int().positive().max(100000).parse(detail[2])
-        const {rows:[row]} = await db.query(`SELECT context_report,context_key,context_payload,input_tokens,output_tokens,cached_tokens
+        const {rows:[row]} = await db.query(`SELECT context_report,context_key,context_payload,input_tokens,output_tokens,cached_tokens,reasoning_tokens
           FROM tiny_dispatches WHERE run_id=$1 AND step=$2`,[id,step])
         const payload = row && await readContext(objects,row)
         if (!payload) return json(404,{error:'此步没有可查看的上下文'})
-        return json(200,{...payload,report:row.context_report,input:row.input_tokens,output:row.output_tokens,cached:row.cached_tokens})
+        return json(200,{...payload,report:row.context_report,input:row.input_tokens,output:row.output_tokens,cached:row.cached_tokens,reasoning:row.reasoning_tokens})
       }
       const match = path.match(/^\/runs\/([^/]+)(?:\/(approve|cancel|events|pause|resume|step|undo|files|download|flow))?$/)
       if (!match) return json(404, { error: '未知接口' })
       const id = z.uuid().parse(match[1])
       if (post && (match[2] === 'pause' || match[2] === 'resume' || match[2] === 'step' || match[2] === 'undo')) {
         const input = await body(req)
+        let stopEpoch: number | undefined
         if (match[2] === 'undo') await undo(db,id,z.strictObject({revision}).parse(input).revision)
-        else await interrupt(db,id,match[2] === 'pause',z.strictObject({epoch:revision}).parse(input).epoch,match[2]==='step')
-        bus.emit(id, match[2])
+        else {
+          const epoch = z.strictObject({epoch:revision}).parse(input).epoch
+          await interrupt(db,id,match[2] === 'pause',epoch,match[2]==='step')
+          if (match[2] === 'pause') stopEpoch = epoch
+        }
+        bus.emit(id, match[2], stopEpoch)
         return json(200, { id })
       }
       if (post && (match[2] === 'approve' || match[2] === 'cancel')) {
@@ -241,8 +266,8 @@ export function control(services: Services, model: string) {
           const {run} = await readSnapshot(objects,row.snapshot)
           if (run.id !== id || run.pending?.id !== decision.id) throw new Conflict('审批与检查点不匹配')
         }
-        await action(db,id,decision ? {...decision,snapshot:checkpoint} : undefined)
-        bus.emit(id, match[2])
+        const epoch = await action(db,id,decision ? {...decision,snapshot:checkpoint} : undefined)
+        bus.emit(id, match[2], match[2] === 'cancel' ? epoch : undefined)
         return json(200, { id })
       }
       if (!get) throw new Invalid()
@@ -280,12 +305,13 @@ export function control(services: Services, model: string) {
       const session = current && { id:current.id, revision:current.revision, head:current.head, active:current.active,
         history:current.base.history, source:mode !== 'exercise' ? '' : current.head === id ? source : await baseSource(objects,current.base).catch(storageFailure) }
       const events = (await db.query('SELECT seq,kind,detail,at FROM tiny_events WHERE run_id=$1 ORDER BY seq', [id])).rows
-      const usage = (await db.query('SELECT step,input_tokens,output_tokens,cached_tokens,outcome,routes,context_report FROM tiny_dispatches WHERE run_id=$1 ORDER BY step', [id])).rows
+      const usage = (await db.query('SELECT step,input_tokens,output_tokens,cached_tokens,reasoning_tokens,outcome,routes,context_report FROM tiny_dispatches WHERE run_id=$1 ORDER BY step', [id])).rows
       const runtime = effectiveSettings(job.context)
       const booking = mode === 'personal' && (await db.query(
         'SELECT id,title,starts_at AS start,ends_at AS "end" FROM tiny_personal_calendar WHERE run_id=$1',[id])).rows[0]
       const { status, epoch, task: prompt, steps, answer, approval } = job
-      json(200, { id, mode, personal:job.context.personal, booking:booking || undefined, task: prompt, model: job.model, status, epoch, steps, answer, source, approval, events, usage,
+      const reasoning = snapshot?.run.end?.reasoning
+      json(200, { id, mode, personal:job.context.personal, booking:booking || undefined, task: prompt, model: job.model, status, epoch, steps, answer, ...(reasoning ? { reasoning } : {}), source, approval, events, usage,
         session, runtime, turns, pending, attempts, debug:job.context.debug, singleStep:job.single_step,
         sourceUnavailable:source===null, permission:runtime.permission })
     } catch (error) {

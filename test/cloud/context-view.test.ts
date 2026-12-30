@@ -72,8 +72,8 @@ test('run step shows the observed usage and safely compares a clipped tool resul
   assert.equal(second.report.pruned,1)
   const list = [{id,task}]
   const usage = [
-    {step:1,outcome:'call',input_tokens:null,output_tokens:null,cached_tokens:null,context_report:first.report},
-    {step:2,outcome:'answer',input_tokens:123,output_tokens:0,cached_tokens:98,context_report:second.report},
+    {step:1,outcome:'call',input_tokens:null,output_tokens:null,cached_tokens:null,reasoning_tokens:null,context_report:first.report},
+    {step:2,outcome:'answer',input_tokens:123,output_tokens:0,cached_tokens:98,reasoning_tokens:42,context_report:second.report},
   ]
   const calls: string[] = []
   const early = Promise.withResolvers<unknown>()
@@ -82,7 +82,7 @@ test('run step shows the observed usage and safely compares a clipped tool resul
     calls.push(path)
     if (path==='/runs') return list
     if (path==='/runs/'+id) return {id,task,usage,model:'llm',status:'done',turns:[turn]}
-    if (path.endsWith('/2')) return {...second,input:123,output:0,cached:98}
+    if (path.endsWith('/2')) return {...second,input:123,output:0,cached:98,reasoning:42}
     if (path.endsWith('/1')) return early.promise
     assert.fail(path)
   },id)
@@ -95,6 +95,7 @@ test('run step shows the observed usage and safely compares a clipped tool resul
   assert.match(output.innerHTML,/模型回报 · 输入 Token<\/dt><dd>123/)
   assert.match(output.innerHTML,/模型回报 · 输出 Token<\/dt><dd>0/)
   assert.match(output.innerHTML,/模型回报 · 缓存命中 Token<\/dt><dd>98 \(80%\)/)
+  assert.match(output.innerHTML,/模型回报 · 思考 Token<\/dt><dd>42/)
   assert.match(output.innerHTML,/第 1 步 → 本步/)
   const snapshot = output.querySelector('[data-cx-snapshot]').innerHTML
   assert.match(snapshot,/运行记录中的原文/)

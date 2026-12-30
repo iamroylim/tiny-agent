@@ -102,7 +102,7 @@ Open `http://127.0.0.1:4317` for the workbench, live flow inspector (`/#flow`), 
 
 Optional environment flags:
 - `TINY_MODEL=openai:<model-id>` — connect to an OpenAI-compatible endpoint (`OPENAI_BASE_URL`, default `http://127.0.0.1:1234`; for cloud HTTPS providers set `TINY_LLM_ALLOW_HOSTS=api.openai.com` and `OPENAI_API_KEY`)
-- `TINY_MODEL=route:<name>` with `TINY_ROUTES` — configure ordered fallback routes with per-candidate cooldown circuit breaking and `Retry-After` handling (see [ADR 0005](docs/decisions/0005-model-gateway.md))
+- `TINY_MODEL=route:<name>` with `TINY_ROUTES` — configure ordered fallback routes with per-candidate cooldown circuit breaking, `Retry-After` handling, and reasoning/thinking block options (`reasoningEffort`, `think`, `interleavedThinking`, `thinkTagMode`; see [ADR 0005](docs/decisions/0005-model-gateway.md))
 - `TINY_LLM_TTFT_MS` / `TINY_LLM_IDLE_MS` / `TINY_LLM_TIMEOUT_MS` — configure split first-byte (default `30000`), stream-idle (`15000`), and total (`300000`) model timeouts
 - `TINY_MODEL=offline` — run without a live LLM using deterministic offline fixtures
 - `TINY_LAB_REDIS=redis-server` — attach an ephemeral local Redis instance over Unix socket

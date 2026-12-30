@@ -80,7 +80,9 @@ export function recorder(db:Pool,job:Job,run:Run,signal?:AbortSignal) {
       const safe=sanitizer(inbox,phase==='request'?96_000:36_000,16_384)
       const state=safe.walk({
         turns:run.turns.length, count:evidence.count, distinct:evidence.distinct,
-        end:run.end??null, pending:run.pending??null, ...locals,
+        end:run.end ? { reason: run.end.reason, answer: run.end.answer } : null,
+        pending:run.pending ? { id: run.pending.id, call: run.pending.call } : null,
+        ...locals,
       })
       const payload=JSON.stringify({state,truncated:safe.truncated})
       hold=await owned(db,job,async tx=>{

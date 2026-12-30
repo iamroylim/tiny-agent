@@ -44,7 +44,7 @@ test('OpenAI streams multiline SSE and split UTF-8 before completion, then repor
 
   stream.enqueue(bytes.encode('\n' + chunk({ content: '文件', thinking: 'private' }) + stop +
     event({ choices: [], usage: { prompt_tokens: 9, completion_tokens: 3 } }) + done))
-  assert.deepEqual(await pending, { answer: '读文件' })
+  assert.deepEqual(await pending, { answer: '读文件', reasoning: { text: 'private', provider: 'openai', model: 'local' } })
   assert.deepEqual(seen, ['读', '文件'])
   assert.deepEqual(usage, [{ input: 9, output: 3 }])
   assert.equal(requests, 1)
@@ -61,7 +61,10 @@ test('OpenAI assembles tool fragments without exposing reasoning or arguments', 
     delta() { assert.fail('tool and reasoning fields must not be forwarded') },
   }, async () => sse((first + next + finishTool +
     event({ choices: [], usage: { prompt_tokens: -1, completion_tokens: 2 } }) + done).replaceAll('\n', '\r')))
-  assert.deepEqual(await decide(context), { name: 'read_file', args: { path: 'sum.js' } })
+  assert.deepEqual(await decide(context), {
+    name: 'read_file', args: { path: 'sum.js' },
+    reasoning: { text: 'private', provider: 'openai', model: 'local' },
+  })
   assert.deepEqual(usage, [{ input: null, output: 2 }])
 })
 

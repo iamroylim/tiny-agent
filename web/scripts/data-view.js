@@ -43,7 +43,7 @@ function redis(data) {
     ${raw({key:data.key,TTL:ttl,XLEN:data.length,subscribed:data.subscribed})}
     <h3>实际字段值 · XREVRANGE</h3>
     ${data.rows.length?raw(data.rows):note('当前没有留存的信号。仅在接入 Redis 后新产生的事件才会写入。')}
-    ${fold('Pub/Sub 频道与用途',{'tiny:wake':'任务 ID · 提示有新状态','tiny:delta':'当前生成的文本片段','tiny:cancel':'请求重新检查执行权'})}
+    ${fold('Pub/Sub 频道与用途',{'tiny:wake':'任务 ID · 提示有新状态','tiny:delta':'当前生成的文本片段','tiny:thinking':'当前生成的思考片段','tiny:cancel':'请求重新检查执行权','tiny:stop':'清理已打断/取消租约的预览缓存'})}
     ${note('Pub/Sub 只转发在线消息，Redis 不保留这些消息的历史。这里只读取本任务 Stream 的 kind 字段。')}`
 }
 

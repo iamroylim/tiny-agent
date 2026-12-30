@@ -203,13 +203,14 @@ export function action(db: Pool, id: string, choice?: { id: string, allow: boole
   return transaction(db, async tx => {
     const changed = choice
       ? await tx.query(`UPDATE tiny_runs SET decision=$3,status='queued'
-          WHERE id=$1 AND status='waiting' AND approval->>'id'=$2 AND ($4::text IS NULL OR snapshot=$4)`, [id, choice.id, choice.allow,choice.snapshot])
+          WHERE id=$1 AND status='waiting' AND approval->>'id'=$2 AND ($4::text IS NULL OR snapshot=$4) RETURNING epoch`, [id, choice.id, choice.allow,choice.snapshot])
       : await tx.query(`UPDATE tiny_runs SET status='cancelled',lease_until=NULL,approval=NULL,decision=NULL
-          WHERE id=$1 AND status IN ('waiting','running','queued','paused')`, [id])
+          WHERE id=$1 AND status IN ('waiting','running','queued','paused') RETURNING epoch`, [id])
     if (!changed.rowCount) throw new Conflict('状态已变化，请刷新')
     if (choice?.snapshot) await event(tx,id,'flow.control.objects.read','审批前已读取检查点')
     if (!choice) await tx.query("UPDATE tiny_attempts SET outcome='cancelled',ended_at=now() WHERE run_id=$1 AND outcome='running'", [id])
     await event(tx, id, choice ? 'approval' : 'cancelled', choice ? choice.allow ? '本次批准' : '本次拒绝' : '任务已取消')
+    return changed.rows[0]?.epoch as number | undefined
   })
 }
 

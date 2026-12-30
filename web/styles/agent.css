@@ -50,6 +50,9 @@
 #live-reply{border-top:1px solid var(--line);padding-top:12px;margin-top:10px;overflow-anchor:none}
 #live-reply .row{color:var(--accent);font-size:12px;font-weight:650}
 #stop-stream{padding:4px 10px;color:var(--ink)}
+#thinking-live,#thinking-final{margin:8px 0;background:#f6f8fb;border-radius:6px;padding:8px 10px;font-size:13px;color:var(--muted)}
+#thinking-live summary,#thinking-final summary{font-size:12px;font-weight:600;color:var(--muted)}
+#thinking-delta,#thinking-body{margin:6px 0 0;max-height:260px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:12.5px/1.6 var(--mono);color:#4b5563;background:transparent;padding:0;border:none}
 #workbench #delta{padding:0;border:none;overflow-wrap:anywhere}
 #delta::after{display:inline-block;content:'';height:1em;width:3px;margin-left:3px;vertical-align:-.12em;background:var(--accent)}
 @media(prefers-reduced-motion:no-preference){#delta::after,#responding i{animation:stream-pulse .85s ease-in-out infinite alternate}}

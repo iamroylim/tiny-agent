@@ -38,7 +38,7 @@
 | [Provider Routing](https://openrouter.ai/docs/guides/routing/provider-selection) 包含排序、候选约束和参数支持检查 | 用部署方给出的有序名单同时限定可选目标。模型名映射到本机 Ollama 或 OpenAI 兼容协议。Agent 强制要求声明支持 tools，评测走纯文本 |
 | [Model Fallbacks](https://openrouter.ai/docs/guides/routing/model-fallbacks) 可以按顺序尝试其他模型 | 只在显式 HTTP 429 或 503 时尝试一次备选。认证失败、内容过滤和格式错误都停止 |
 | [流式错误](https://openrouter.ai/docs/api_reference/streaming) 可能在成功响应开始后出现 | 收到 HTTP 200 后，即使尚未显示文字也不换目标。Ollama 必须读到合法结束帧。OpenAI 兼容对话用 SSE，要求收到 `[DONE]`。上游直接返回 JSON 时解析同一次响应 |
-| [用量统计](https://openrouter.ai/docs/cookbook/administration/usage-accounting) 区分不同 Token 与费用 | 记录端点实际报告的输入、输出及缓存命中（`cached_tokens` / `cache_read_input_tokens`）Token。缺失记 null，不估算账单，也不把一次逻辑决策当成只付一次费 |
+| [用量统计](https://openrouter.ai/docs/cookbook/administration/usage-accounting) 区分不同 Token 与费用 | 记录端点实际报告的输入、输出、缓存命中（`cached_tokens` / `cache_read_input_tokens`）及思考（`reasoning_tokens`）Token。缺失记 null，不估算账单，也不把一次逻辑决策当成只付一次费 |
 
 OpenRouter 可以分别选择模型及承载同一模型的供应商。Tiny 的候选只标识「协议 + 模型名」。同一模型在两个协议端点出现时，是否真的提供相同权重和能力，由部署者负责验证。`openai:` 在此表示 OpenAI 兼容协议；默认仅允许回环地址，显式配置 `TINY_LLM_ALLOW_HOSTS`（HTTPS 域名白名单，并在建立 TCP 连接时校验证书与解析 IP 禁止私网/元数据地址）与 `OPENAI_API_KEY` 后可连接云端 HTTPS 服务。
 
@@ -70,10 +70,20 @@ npm run lab
 
 [路由器](../../src/llm/router.ts)过滤后经 `RouteBreaker` 跳过冷却中的候选（尊重 `Retry-After` 头与连续繁忙退避，全员冷却时快速失败不继续轰炸上游），每步最多发起两次真实 HTTP 尝试；超时拆分为首字超时（`TINY_LLM_TTFT_MS`，默认 30s）、流式字间空闲超时（`TINY_LLM_IDLE_MS`，默认 15s）与整步总截止时间（`TINY_LLM_TIMEOUT_MS`，默认 300s）。调用前后经 [Worker](../../src/worker/runner.ts) 在短事务内验证租约、登记或更新 `tiny_dispatches.routes`，HTTP 不在事务内等待。主任务默认最多 12 步，对应命名路由最多派发 24 次模型请求。把[决策上限](../runtime.md#settings)调整为 N，主任务最多派发 2N 次。独立脚本复核和 Promptfoo 批次有自己的限制。这个上限不包含下游代理内部可能发生的转发。
 
+## 思考块（Thinking / Reasoning Block）与交错思考纪律
+
+推理模型（如 DeepSeek-R1/V3.2、Qwen3、o3 等）在流式与上下文编排上采用严格隔离的五层闭环：
+
+1. **规范化数据模型**：思考内容以结构化 `ReasoningBlock`（`{ text, provider, model, signature?, redacted? }`）存于 OSS 检查点的 `Turn` 与 `Run.end`；绝不混入 `tiny_runs.answer`、`tiny_events` 或 `progress()` 停滞证据。
+2. **原生解析与 `<think>` 状态机**：优先读取 OpenAI `delta.reasoning_content` / `reasoning` 与 Ollama `message.thinking`；无原生思考字段且正文开头出现 `<think>` 时（可通过候选 `thinkTagMode: 'off'` 关闭），通过流式状态机剥离 `<think>...</think>`，不误伤正文或代码中的 `<think>` 字面量，未闭合块按不完整报错。
+3. **双通道实时流**：Redis 独立频道（`tiny:thinking` / `tiny:delta`）与 SSE（`event: thinking` / `event: delta`）分通道缓存、背压追赶，并在暂停/取消时跨进程失效旧租约预览，前端在回答上方独立折叠展示思考过程。
+4. **跨轮剥离与同模型交错回传**：跨用户轮次（`history[]`）永久剥离思考块以保住 KV Cache 前缀稳定；同轮多步工具链默认不回传，仅在路由候选显式配置 `interleavedThinking: true` 且 `(provider, model)` 与当前目标完全一致时回传，跨模型降级自动剥离异构思考与签名，并在预算紧张时优先于工具回执裁剪旧步思考。
+5. **预算与计量**：路由候选可按需声明 `reasoningEffort`（OpenAI）或 `think`（Ollama）；对配置 `reasoningEffort` 或 o 系列 / GPT-5 等推理模型自动发送 `max_completion_tokens`，其余兼容端点沿用 `max_tokens`。思考与正文共享 `outputReserve`（`max_tokens` / `max_completion_tokens` / `num_predict`），部署方需为开启思考的候选留足输出上限。上游返回的 `completion_tokens_details.reasoning_tokens` 持久化至 `tiny_dispatches.reasoning_tokens`。
+
 ## 5　怎样从 Trace 查出故障
 
 ```sql
-SELECT step, outcome, input_tokens, output_tokens, cached_tokens, routes
+SELECT step, outcome, input_tokens, output_tokens, cached_tokens, reasoning_tokens, routes
 FROM tiny_dispatches
 WHERE run_id = $1 ORDER BY step;
 ```

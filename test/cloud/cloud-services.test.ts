@@ -54,14 +54,22 @@ test('cloud bus · 真实 Redis 进程停机、本地派发和重连', { skip: !
   try {
     await start()
     left.delta('run', 1, 'online', 1, 1)
-    await waitFor('remote online delta', async () => remote.includes('online') ? true : undefined, 3000)
+    left.thinking('run', 1, 'ponder', 1, 1)
+    await waitFor('remote online delta', async () => remote.includes('online') && right.previewThinking('run')?.chunk === 'ponder' ? true : undefined, 3000)
+    left.emit('run', 'pause', 1)
+    await waitFor('remote pause clears previews', async () => !right.preview('run') && !right.previewThinking('run') ? true : undefined, 3000)
+    left.delta('run', 1, 'stale-after-pause', 1, 1)
+    left.thinking('run', 1, 'stale-thought', 1, 1)
+    await new Promise(r => setTimeout(r, 80))
+    assert.equal(right.preview('run'), undefined)
+    assert.equal(right.previewThinking('run'), undefined)
     await stop()
     await waitFor('Redis offline', async () => !left.ready && !right.ready ? true : undefined, 3000)
-    left.delta('run', 1, 'offline', 1, 1)
+    left.delta('run', 2, 'offline', 1, 1)
     assert.deepEqual(local, ['online', 'offline'])
     assert.deepEqual(remote, ['online'])
     await start()
-    left.delta('run', 1, 'reconnected', 1, 1)
+    left.delta('run', 2, 'reconnected', 1, 1)
     await waitFor('remote reconnected delta', async () => remote.includes('reconnected') ? true : undefined, 3000)
     assert.deepEqual(local, ['online', 'offline', 'reconnected'])
     assert.deepEqual(remote, ['online', 'reconnected'])
@@ -106,4 +114,47 @@ test('stream · replay isolates runs, discards stale frames, bounds retention an
   assert.equal(bus.preview('one'),undefined)
   for (let i=0;i<24;i++) bus.delta(String(i),1,'reply',1,1)
   assert.equal(bus.preview('two'),undefined)
+})
+
+test('stream · thinking channel stays isolated from delta, evicts stale sibling previews, and clears on pause/cancel', t => {
+  const bus = signals()
+  t.after(() => bus.close())
+  const textEvents: unknown[] = []
+  const thinkingEvents: unknown[] = []
+  bus.onDelta('r1', (...args) => textEvents.push(args))
+  bus.onThinking('r1', (...args) => thinkingEvents.push(args))
+
+  bus.thinking('r1', 1, 'plan ', 1, 1)
+  bus.thinking('r1', 1, 'step', 1, 1)
+  bus.delta('r1', 1, 'answer', 1, 1)
+  assert.deepEqual(bus.previewThinking('r1'), { epoch: 1, step: 1, attempt: 1, chunk: 'plan step' })
+  assert.deepEqual(bus.preview('r1'), { epoch: 1, step: 1, attempt: 1, chunk: 'answer' })
+  assert.deepEqual(thinkingEvents, [[1, 'plan ', 1, 1], [1, 'step', 1, 1]])
+  assert.deepEqual(textEvents, [[1, 'answer', 1, 1]])
+
+  // Advancing to a newer attempt/step on thinking evicts stale text preview and rejects late frames even after 70 other runs.
+  bus.thinking('r1', 1, 'retry thought', 1, 2)
+  assert.equal(bus.preview('r1'), undefined)
+  assert.deepEqual(bus.previewThinking('r1'), { epoch: 1, step: 1, attempt: 2, chunk: 'retry thought' })
+  for (let i = 0; i < 70; i++) bus.delta('other-run-' + i, 1, 'x', 1, 1)
+  bus.delta('r1', 1, 'late attempt 1 answer', 1, 1)
+  assert.equal(bus.preview('r1'), undefined)
+  assert.deepEqual(textEvents, [[1, 'answer', 1, 1]])
+
+  // Pause/cancel clears both previews and rejects in-flight frames for the stopped epoch even after 70 other pauses.
+  bus.emit('r1', 'pause', 1)
+  assert.equal(bus.previewThinking('r1'), undefined)
+  assert.equal(bus.preview('r1'), undefined)
+  for (let i = 0; i < 70; i++) bus.emit('other-pause-' + i, 'pause', 1)
+  bus.delta('r1', 1, 'in-flight after pause', 1, 2)
+  bus.thinking('r1', 1, 'in-flight thought', 1, 2)
+  assert.equal(bus.preview('r1'), undefined)
+  assert.equal(bus.previewThinking('r1'), undefined)
+  bus.delta('r1', 2, 'resumed epoch 2', 1, 1)
+  assert.deepEqual(bus.preview('r1'), { epoch: 2, step: 1, attempt: 1, chunk: 'resumed epoch 2' })
+
+  // A delayed pause for epoch 0 (queued before claim) must not clear a live epoch 1 preview.
+  bus.delta('r2', 1, 'live epoch 1', 1, 1)
+  bus.emit('r2', 'pause', 0)
+  assert.deepEqual(bus.preview('r2'), { epoch: 1, step: 1, attempt: 1, chunk: 'live epoch 1' })
 })

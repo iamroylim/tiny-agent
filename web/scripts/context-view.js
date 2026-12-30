@@ -112,6 +112,7 @@ function usageMarkup(run,row,r) {
   return `<dl class="cx-metrics">
     ${metric('模型回报 · 输入 Token',number(row.input_tokens))}${metric('模型回报 · 输出 Token',number(row.output_tokens))}
     ${row.cached_tokens != null ? metric('模型回报 · 缓存命中 Token',number(row.cached_tokens)+cacheRate) : ''}
+    ${row.reasoning_tokens != null ? metric('模型回报 · 思考 Token',number(row.reasoning_tokens)) : ''}
     ${r?.summaryUsage ? metric('摘要请求 · 输入 / 输出 Token',number(r.summaryUsage.input)+' / '+number(r.summaryUsage.output)) : ''}
     ${metric('编译协议',r?.protocol ?? '—')}${metric('计数器',r?.tokenizer ?? '—')}
   </dl>
@@ -227,7 +228,7 @@ function renderRun(root, run, api, shared) {
     try {
       const data = await api('/runs/'+runPath+'/context/'+encodeURIComponent(row.step))
       if (ticket !== request) return
-      snapshotOutput = render(data.report ?? row.context_report,{...row,input_tokens:data.input,output_tokens:data.output,cached_tokens:data.cached ?? row.cached_tokens})
+      snapshotOutput = render(data.report ?? row.context_report,{...row,input_tokens:data.input,output_tokens:data.output,cached_tokens:data.cached ?? row.cached_tokens,reasoning_tokens:data.reasoning ?? row.reasoning_tokens})
       snapshotOutput.innerHTML = snapshotMarkup(run,row,data)
     } catch (error) {
       if (ticket === request) snapshotOutput.innerHTML = empty('无法读取消息快照。'+error.message)
