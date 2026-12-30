@@ -94,11 +94,11 @@
           </section>
           <section id="detail" hidden>
             <div class="row"><h2 id="task-title"></h2><div class="actions"><span id="status" class="tag" role="status"></span><button id="step" type="button" hidden>下一步</button><button id="interrupt" type="button" hidden>打断</button><button id="cancel" class="danger" type="button" hidden>取消任务</button></div></div>
-            <ul class="facts"><li>步数<strong id="steps"></strong></li><li>执行轮次<strong id="epoch"></strong></li><li>模型<strong id="model"></strong></li><li>权限<strong id="policy"></strong></li></ul>
+            <ul class="facts"><li>步数<strong id="steps"></strong></li><li>执行轮次<strong id="epoch"></strong></li><li>模型<strong id="model"></strong></li><li>权限<strong id="policy"></strong></li><li id="verify-fact" hidden>验证<strong id="verify-status"></strong></li><li id="publish-fact" hidden>发布<strong id="publish-status"></strong></li></ul>
             <details id="run-config"><summary>本轮配置 <span id="config-version"></span></summary>
               <p id="config-rules"></p><p id="config-tools"></p><h3>系统提示词</h3><pre id="config-prompt"></pre>
             </details>
-            <p class="run-id muted">任务 ID <span id="run-id"></span></p><p id="calendar-receipt" class="notice" role="status" hidden></p><div id="receipts"></div><div id="responding" role="status" hidden><i></i> 等待模型输出…</div>
+            <p class="run-id muted">任务 ID <span id="run-id"></span></p><p id="verify-note" class="notice" role="status" hidden></p><p id="calendar-receipt" class="notice" role="status" hidden></p><div id="receipts"></div><div id="responding" role="status" hidden><i></i> 等待模型输出…</div>
             <div id="live-reply" hidden><div class="row"><span id="stream-status" role="status">Tiny Agent · 流式输出中</span><button type="button" id="stop-stream">停止生成</button></div>
               <details id="thinking-live" hidden><summary>思考过程</summary><pre id="thinking-delta"></pre></details>
               <pre id="delta" hidden></pre></div>

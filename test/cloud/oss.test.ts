@@ -1,6 +1,8 @@
+import { once } from 'node:events'
+import { createServer } from 'node:http'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { ossObjects } from '../../src/infra/oss.ts'
+import { createAbortableOssTransport, ossObjects } from '../../src/infra/oss.ts'
 
 test('OSS refuses versioned buckets, enforces conditional creation and preserves winning bytes',async () => {
   const writes = new Map<string,Buffer>()
@@ -21,4 +23,36 @@ test('OSS refuses versioned buckets, enforces conditional creation and preserves
   assert.equal(Buffer.from(await objects.get('state/a')).toString(),'original')
   await objects.remove('state/a')
   assert.equal(writes.size,0)
+})
+
+test('OSS abortable transport cancels underlying HTTP requests on per-call abort and close()', async t => {
+  let closedSockets = 0
+  let arrived = Promise.withResolvers<void>()
+  const server = createServer((req, _res) => {
+    arrived.resolve()
+    req.socket.once('close', () => { closedSockets++ })
+  }).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { server.close(); server.closeAllConnections() })
+  const addr = server.address()
+  assert.ok(addr && typeof addr === 'object')
+  const url = `http://127.0.0.1:${addr.port}/object`
+
+  // 1. Per-call AbortSignal aborts the actual HTTP socket.
+  const transport = createAbortableOssTransport()
+  const ac = new AbortController()
+  const first = transport.runWithSignal(ac.signal, () => transport.urllib.request(url, { method: 'GET' }))
+  await arrived.promise
+  ac.abort(new DOMException('cancelled', 'AbortError'))
+  await assert.rejects(first, { name: 'AbortError' })
+
+  // 2. close() cancels in-flight transport requests and tears down keep-alive agents.
+  arrived = Promise.withResolvers<void>()
+  const second = transport.runWithSignal(undefined, () => transport.urllib.request(url, { method: 'GET' }))
+  await arrived.promise
+  transport.close()
+  await assert.rejects(second, { name: 'AbortError' })
+  // Allow socket close event to fire on server.
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.ok(closedSockets >= 2, `expected both aborted sockets closed, got ${closedSockets}`)
 })

@@ -259,3 +259,34 @@ test('uses the actual pgvector cosine operator when the PGlite extension is load
   await initKnowledge(db)
   await checkHybrid(db,'pgvector',t)
 })
+
+test('DB-side GIN pushdown retrieves accurately over >256 legacy NULL rows and large doc sets', async () => {
+  const { db } = services
+  // Insert 280 legacy rows (>256 single batch limit) with search_terms IS NULL and target at row #280.
+  const legacyBulk = Array.from({ length: 279 }, (_, i) => ({
+    title: `Legacy noise ${i}`,
+    text: `Old background row ${i}.`,
+  }))
+  await db.query(`INSERT INTO tiny_knowledge_docs(title, text, approved)
+    SELECT title, text, true FROM jsonb_to_recordset($1::jsonb) AS r(title text, text text)`, [JSON.stringify(legacyBulk)])
+  await db.query(`INSERT INTO tiny_knowledge_docs(title, text, approved)
+    VALUES ('Legacy note #280', 'Unique needle phoenix token.', true)`)
+  const legacyHit = await retrieveMemory(db, 'phoenix')
+  assert.equal(legacyHit.sources.length, 1)
+  assert.match(legacyHit.sources[0].text, /phoenix/)
+
+  // Bulk insert 500 unrelated noise docs + 1 target doc and verify fast indexed retrieval.
+  const bulk = Array.from({ length: 500 }, (_, i) => ({
+    title: `Noise entry ${i}`,
+    text: `Ordinary background record number ${i}.`,
+    terms: ['noise', 'entry', String(i), 'ordinary', 'background', 'record', 'number'],
+  }))
+  await db.query(`INSERT INTO tiny_knowledge_docs(title, text, approved, search_terms)
+    SELECT title, text, true, terms FROM jsonb_to_recordset($1::jsonb)
+    AS r(title text, text text, terms text[])`, [JSON.stringify(bulk)])
+  const target = await addDoc(db, '数据库连接池调优', '排查 PostgreSQL 连接泄漏与超时告警。')
+  await approveDoc(db, target)
+  const recall = await retrieveMemory(db, '连接泄漏 PostgreSQL')
+  assert.equal(recall.sources.length, 1)
+  assert.equal(recall.sources[0].id, target)
+})

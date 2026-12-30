@@ -63,6 +63,8 @@ services:
   worker:
     <<: *service
     command: ["worker"]
+    # Bubblewrap requires unprivileged user/mount namespaces inside the non-root, cap-dropped worker container.
+    security_opt: ["no-new-privileges:true", "seccomp:unconfined", "apparmor:unconfined"]
     deploy:
       replicas: 2
 

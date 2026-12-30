@@ -11,7 +11,25 @@ export const bounds = {
   repeatLimit: { min: 2, max: 6 },
   stallLimit: { min: 2, max: 6 },
   promptLength: 4000,
+  budget: {
+    maxTotalCalls: { min: 1, max: 200 },
+    maxTotalTokens: { min: 1000, max: 10_000_000 },
+    maxWallMs: { min: 1_000, max: 3_600_000 },
+  },
 }
+
+export const budgetDefaults = {
+  maxTotalCalls: 24,
+  maxTotalTokens: 200_000,
+  maxWallMs: 300_000,
+}
+
+export const budgetSchema = z.strictObject({
+  maxTotalCalls: z.int().min(bounds.budget.maxTotalCalls.min).max(bounds.budget.maxTotalCalls.max),
+  maxTotalTokens: z.int().min(bounds.budget.maxTotalTokens.min).max(bounds.budget.maxTotalTokens.max),
+  maxWallMs: z.int().min(bounds.budget.maxWallMs.min).max(bounds.budget.maxWallMs.max),
+})
+export type BudgetPolicy = z.infer<typeof budgetSchema>
 
 const limit = ({ min, max }: { min:number, max:number }) => z.int().min(min).max(max)
 const names = z.array(z.enum(allToolNames)).max(allToolNames.length).refine(names => new Set(names).size === names.length)
@@ -24,11 +42,22 @@ export const configSchema = z.strictObject({
   enabledTools: names,
   askTools: names.default([]),
   context: policySchema.default(contextDefaults),
+  budget: budgetSchema.default(budgetDefaults),
 })
 const snapshot = z.strictObject({ revision: z.int().min(0), config:configSchema })
 export type RuntimeSettings = z.infer<typeof snapshot>
+
+export const mutatingToolNames = new Set(['edit_file', 'write_file', 'delete_file', 'rename_file', 'run_shell'])
+const projectOnlyTools = new Set(['write_file', 'delete_file', 'rename_file', 'search_files', 'diff_files', 'run_project_check'])
+
 export const defaults: RuntimeSettings['config'] = {
-  ...defaultLimits, systemPrompt: defaultSystemPrompt, permission: 'ask', enabledTools: [...toolNames,'write_file','search_files'], askTools: [], context: contextDefaults,
+  ...defaultLimits,
+  systemPrompt: defaultSystemPrompt,
+  permission: 'ask',
+  enabledTools: [...toolNames, 'write_file', 'delete_file', 'rename_file', 'search_files', 'diff_files', 'run_project_check'],
+  askTools: [],
+  context: contextDefaults,
+  budget: budgetDefaults,
 }
 
 export async function readSettings(db: Pool | PoolClient, lock = false) {
@@ -53,13 +82,12 @@ export function effectiveSettings(context: { mode?:string, runtime?: RuntimeSett
     return { revision, ...config, permission:readOnly ? 'read-only' : 'ask',
       enabledTools:readOnly ? ['agenda'] : ['agenda','book'], askTools:readOnly ? [] : ['book'] }
   }
-  const tools = config.enabledTools.filter(name=>context.mode === 'agent' ? name !== 'run_shell'
-    : name !== 'write_file' && name !== 'search_files')
+  const tools = config.enabledTools.filter(name => context.mode === 'agent' ? true : !projectOnlyTools.has(name))
   const readOnly = context.permission === 'read-only' || config.permission === 'read-only'
-    || !tools.some(t => t === 'write_file' || t === 'edit_file' || t === 'run_shell')
+    || !tools.some(t => mutatingToolNames.has(t))
   return {
     revision, ...config,
     permission: readOnly ? 'read-only' : 'ask',
-    enabledTools: tools.filter(name => !readOnly || (name !== 'write_file' && name !== 'edit_file' && name !== 'run_shell')) as string[],
+    enabledTools: tools.filter(name => !readOnly || !mutatingToolNames.has(name)) as string[],
   }
 }

@@ -12,21 +12,61 @@ import type { Run } from '../core/runtime.ts'
 
 export type Snapshot = { run: Run, source: string, files?: ProjectFiles }
 export type Objects = {
-  put(key: string, data: Buffer): Promise<void>
-  get(key: string): Promise<Uint8Array>
-  remove(key: string): Promise<void>
+  put(key: string, data: Buffer, signal?: AbortSignal): Promise<void>
+  get(key: string, signal?: AbortSignal): Promise<Uint8Array>
+  remove(key: string, signal?: AbortSignal): Promise<void>
   close(): void
+}
+
+export function resolveObjectTimeoutMs(override?: number): number {
+  if (override !== undefined && Number.isFinite(override) && override >= 50) return Math.floor(override)
+  const raw = process.env.TINY_OBJECT_TIMEOUT_MS
+  if (raw) {
+    const n = Number(raw)
+    if (Number.isFinite(n) && n >= 50) return Math.floor(n)
+  }
+  return 15_000
+}
+
+export function withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    void promise.catch(() => {})
+    return Promise.reject(signal.reason)
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      error => { signal.removeEventListener('abort', onAbort); reject(error) },
+    )
+  })
+}
+
+async function abortableDelay(ms: number, signal?: AbortSignal) {
+  if (!signal) {
+    await new Promise(resolve => setTimeout(resolve, ms))
+    return
+  }
+  signal.throwIfAborted()
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve() }, ms)
+    const onAbort = () => { clearTimeout(timer); reject(signal.reason) }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 export function files(dir: string): Objects {
   return {
-    async put(key, data) {
+    async put(key, data, signal) {
+      signal?.throwIfAborted()
       const path = join(dir, key)
       await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-      await writeFile(path, data, { flag: 'wx', mode: 0o600 })
+      await writeFile(path, data, { flag: 'wx', mode: 0o600, signal })
     },
-    get: key => readFile(join(dir, key)),
-    remove: key => rm(join(dir, key), { force: true }),
+    get: (key, signal) => readFile(join(dir, key), { signal }),
+    remove: (key, signal) => withAbort(rm(join(dir, key), { force: true }), signal),
     close() {},
   }
 }
@@ -40,42 +80,67 @@ export async function bucket(endpoint: string, name: string, accessKeyId: string
   })
   const Bucket = name
   return {
-    async put(Key, Body) {
-      await s3.send(new sdk.PutObjectCommand({ Bucket, Key, Body, IfNoneMatch: '*' }))
+    async put(Key, Body, signal) {
+      await s3.send(new sdk.PutObjectCommand({ Bucket, Key, Body, IfNoneMatch: '*' }), signal ? { abortSignal: signal } : undefined)
     },
-    async get(Key) {
-      const response = await s3.send(new sdk.GetObjectCommand({ Bucket, Key }))
-      return response.Body!.transformToByteArray()
+    async get(Key, signal) {
+      const response = await s3.send(new sdk.GetObjectCommand({ Bucket, Key }), signal ? { abortSignal: signal } : undefined)
+      return withAbort(response.Body!.transformToByteArray(), signal)
     },
-    async remove(Key) { await s3.send(new sdk.DeleteObjectCommand({ Bucket, Key })) },
+    async remove(Key, signal) {
+      await s3.send(new sdk.DeleteObjectCommand({ Bucket, Key }), signal ? { abortSignal: signal } : undefined)
+    },
     close() { s3.destroy() },
   }
 }
 
 export class StorageUnavailable extends Error {}
 
-async function transfer<T>(io: () => Promise<T>): Promise<T> {
-  try { return await io() } catch {
-    await new Promise(resolve => setTimeout(resolve, 120))
-    try { return await io() } catch { throw new StorageUnavailable() }
+async function transfer<T>(io: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal, timeoutMs?: number): Promise<T> {
+  const limit = resolveObjectTimeoutMs(timeoutMs)
+  const attempt = async () => {
+    signal?.throwIfAborted()
+    const deadline = AbortSignal.timeout(limit)
+    const active = signal ? AbortSignal.any([signal, deadline]) : deadline
+    try {
+      return await withAbort(io(active), active)
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason
+      if (deadline.aborted) throw new StorageUnavailable('object timeout')
+      throw error
+    }
+  }
+  try {
+    return await attempt()
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason
+    if (error instanceof StorageUnavailable) throw error
+    await abortableDelay(120, signal)
+    try {
+      return await attempt()
+    } catch (retryError) {
+      if (signal?.aborted) throw signal.reason
+      throw new StorageUnavailable(retryError instanceof Error ? retryError.message : 'unavailable')
+    }
   }
 }
 
-export async function readSnapshot(objects: Objects, key: string): Promise<Snapshot> {
-  return JSON.parse(gunzipSync(await transfer(() => objects.get(key)), { maxOutputLength: 16*1024*1024 }).toString())
+export async function readSnapshot(objects: Objects, key: string, signal?: AbortSignal, timeoutMs?: number): Promise<Snapshot> {
+  const bytes = await transfer(active => objects.get(key, active), signal, timeoutMs)
+  return JSON.parse(gunzipSync(bytes, { maxOutputLength: 16 * 1024 * 1024 }).toString())
 }
 
-export async function baseFiles(objects: Objects, base?: Base): Promise<ProjectFiles> {
+export async function baseFiles(objects: Objects, base?: Base, signal?: AbortSignal, timeoutMs?: number): Promise<ProjectFiles> {
   if (!base?.key) return projectFilesSchema.parse(base?.initialFiles)
-  const state = await readSnapshot(objects,base.key)
+  const state = await readSnapshot(objects, base.key, signal, timeoutMs)
   if (state.run.id !== base.headId || state.run.end?.reason !== 'done') throw new Error('Invalid session head.')
   return projectFilesSchema.parse(state.files)
 }
 
-export async function baseSource(objects: Objects, base?: Base) {
+export async function baseSource(objects: Objects, base?: Base, signal?: AbortSignal, timeoutMs?: number) {
   if (!base) return fixture
   if (base.key) {
-    const state = await readSnapshot(objects, base.key)
+    const state = await readSnapshot(objects, base.key, signal, timeoutMs)
     if (state.run.id !== (base.headId ?? base.history.at(-1)?.id) || state.run.end?.reason !== 'done') throw new Error('Invalid session head.')
     return state.source
   }
@@ -84,23 +149,39 @@ export async function baseSource(objects: Objects, base?: Base) {
 }
 
 export async function publish(db: Pool, objects: Objects, job: Job, value: Snapshot,
-  committed?: (tx:PoolClient)=>Promise<void>) {
+  committed?: (tx:PoolClient)=>Promise<void>, signal?: AbortSignal, timeoutMs?: number,
+  measureElapsedMs?: () => number) {
+  signal?.throwIfAborted()
   // Abort before object I/O if local lease headroom is too tight; PG owned() remains authoritative.
   if (job.leaseDeadline !== undefined && job.leaseDeadline - Date.now() < (job.leaseGuardMs ?? 3000)) {
     throw new LostLease()
   }
+  const putStarted = Date.now()
   const key = 'state/' + job.id + '/' + job.epoch + '/' + randomUUID() + '.json.gz'
   const { steps, pending } = value.run
   await db.query('INSERT INTO tiny_objects(key,run_id,epoch) VALUES ($1,$2,$3)', [key, job.id, job.epoch])
   // A timed-out PUT may have succeeded. Retrying uses a fresh key on the next claim.
   const content = Buffer.from(JSON.stringify(value))
   if (content.byteLength>16*1024*1024) throw new Error('Checkpoint too large.')
-  try { await objects.put(key, gzipSync(content)) }
-  catch { throw new StorageUnavailable('unavailable') }
+  const limit = resolveObjectTimeoutMs(timeoutMs)
+  const deadline = AbortSignal.timeout(limit)
+  const active = signal ? AbortSignal.any([signal, deadline]) : deadline
+  try {
+    await withAbort(objects.put(key, gzipSync(content), active), active)
+  } catch {
+    if (signal?.aborted) throw signal.reason
+    throw new StorageUnavailable('unavailable')
+  }
+  signal?.throwIfAborted()
+  const baseElapsed = Math.max(0, Math.round(value.run.budget?.elapsedMs ?? 0))
+  // Measure elapsed active time after the checkpoint upload completes so slow uploads count against maxWallMs.
+  const persistedElapsedMs = measureElapsedMs
+    ? Math.max(baseElapsed, Math.round(measureElapsedMs()))
+    : baseElapsed + Math.max(0, Date.now() - putStarted)
   await owned(db, job, async tx => {
-    await tx.query(`UPDATE tiny_runs SET snapshot=$2,steps=$3,
+    await tx.query(`UPDATE tiny_runs SET snapshot=$2,steps=$3,elapsed_ms=GREATEST(elapsed_ms,$5),
       decision=CASE WHEN $4 THEN decision END,approval=CASE WHEN $4 THEN approval END WHERE id=$1`,
-      [job.id, key, steps, !!pending])
+      [job.id, key, steps, !!pending, persistedElapsedMs])
     await event(tx, job.id, 'flow.worker.objects.write', '已上传检查点并切换版本指针')
     await committed?.(tx)
     if (steps > job.steps) {
@@ -110,12 +191,13 @@ export async function publish(db: Pool, objects: Objects, job: Job, value: Snaps
   })
   job.steps = steps
   job.snapshot = key
+  job.elapsed_ms = Math.max(job.elapsed_ms ?? 0, persistedElapsedMs)
 }
 
 // Inspector payloads are observations, not recovery checkpoints. A failed upload
 // may lose the preview but must not change which operation is approved.
 export async function recordContext(db:Pool, objects:Objects, job:Job, step:number,
-  {messages,tools,report}: Pick<Prepared,'messages'|'tools'|'report'>) {
+  {messages,tools,report}: Pick<Prepared,'messages'|'tools'|'report'>, signal?: AbortSignal, timeoutMs?: number) {
   const raw = Buffer.from(JSON.stringify({messages,tools}))
   const body = gzipSync(raw)
   const large = raw.length>32*1024
@@ -123,7 +205,13 @@ export async function recordContext(db:Pool, objects:Objects, job:Job, step:numb
   if (large) {
     key = 'state/'+job.id+'/'+job.epoch+'/context-'+randomUUID()+'.json.gz'
     await db.query('INSERT INTO tiny_objects(key,run_id,epoch) VALUES ($1,$2,$3)',[key,job.id,job.epoch])
-    try { await objects.put(key,body) } catch { key = null }
+    const limit = resolveObjectTimeoutMs(timeoutMs)
+    const deadline = AbortSignal.timeout(limit)
+    const active = signal ? AbortSignal.any([signal, deadline]) : deadline
+    try { await withAbort(objects.put(key,body,active), active) } catch {
+      if (signal?.aborted) throw signal.reason
+      key = null
+    }
   }
   await owned(db,job,async tx=>{
     const row=await tx.query(`UPDATE tiny_dispatches SET context_report=$3,context_payload=$4,context_key=$5
@@ -132,8 +220,8 @@ export async function recordContext(db:Pool, objects:Objects, job:Job, step:numb
     if (large && !key) await event(tx,job.id,'observation_missing','未存入本步模型输入，预算记录已保留')
   })
 }
-export async function readContext(objects:Objects, row:{context_key:string|null,context_payload:Buffer|null}) {
-  const data = row.context_key ? await transfer(()=>objects.get(row.context_key!)) : row.context_payload
+export async function readContext(objects:Objects, row:{context_key:string|null,context_payload:Buffer|null}, signal?: AbortSignal) {
+  const data = row.context_key ? await transfer(active => objects.get(row.context_key!, active), signal) : row.context_payload
   if (!data) return
   return JSON.parse(gunzipSync(data,{maxOutputLength:32*1024*1024}).toString())
 }

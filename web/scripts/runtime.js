@@ -4,16 +4,25 @@ const limits = {
   stallLimit: ['连续无新进展', '连续 N 次执行只得到已见过的结果时停止。'],
 }
 const tools = {
-  load_skill: ['加载技能', '读取内置 Skill 的操作说明'],
+  load_skill: ['加载技能', '读取内置或项目 Skill 的操作说明'],
   list_files: ['列出目录', '查看会话副本的文件列表'],
   read_file: ['读取文件', '读取工作区中的文本文件'],
-  check_js: ['验证代码', '通过 MCP 在 QuickJS 中运行检查'],
+  check_js: ['验证单文件 JS', '通过 MCP 在 QuickJS 中运行检查'],
+  run_project_check: ['运行项目验证', '隔离运行多文件 test、typecheck 或 syntax 检查'],
+  diff_files: ['查看差异', '生成相对会话基线的 unified diff'],
   edit_file: ['编辑文件', '精确替换一处内容，每次都需审批'],
   write_file: ['新建或覆盖文件', '完整内容逐次审批，仅项目对话'],
+  delete_file: ['删除文件', '删除工作区文件，每次都需审批'],
+  rename_file: ['重命名文件', '移动或重命名文件，每次都需审批'],
   search_files: ['搜索文件', '在项目文件中搜索指定文本'],
   update_plan: ['更新计划', '保留计划版本与执行状态'],
-  delegate_agents: ['委派子任务', '最多 4 项，只读并发上限 2'],
-  run_shell: ['隔离 Shell', '仅单文件练习沙箱，项目对话不可用'],
+  delegate_agents: ['委派子任务', '最多 4 项，只读并发上限 2，共享整轮预算'],
+  run_shell: ['隔离 Shell', '需部署方开启 Seatbelt/Bubblewrap，每次都需审批'],
+}
+const runBudgetFields = {
+  maxTotalCalls: ['整轮模型请求上限', 1, 200],
+  maxTotalTokens: ['整轮 Token 上限', 1000, 10000000],
+  maxWallMs: ['整轮耗时上限 (ms)', 1000, 3600000],
 }
 const budgets = {
   window:['模型窗口',4096,1048576], outputReserve:['输出预留',256,131072],
@@ -40,7 +49,7 @@ export async function runtimePanel(view, api) {
     `<label class="tool-row"><span><b>${title}</b> <code>${name}</code><small>${description}</small></span>
       <select name="tool-${name}" aria-label="${title} ${name}">
         <option value="off">禁用</option>
-        ${['write_file','edit_file','run_shell'].includes(name) ? '' : '<option value="allow">允许</option>'}
+        ${['write_file','edit_file','delete_file','rename_file','run_shell'].includes(name) ? '' : '<option value="allow">允许</option>'}
         <option value="ask">逐次审批</option>
       </select></label>`).join('')
 
@@ -53,7 +62,10 @@ export async function runtimePanel(view, api) {
     <p id="rt-message" class="notice" role="status"></p>
     <div class="runtime-grid">
       <div class="stack">
-        <section class="panel"><h2>决策与停止条件</h2>${numberFields}</section>
+        <section class="panel"><h2>决策与停止条件</h2>${numberFields}
+          <div class="budget-grid">${Object.entries(runBudgetFields).map(([key,[label,min,max]])=>`<label>${label}<input type="number" name="budget-${key}" min="${min}" max="${max}" step="1" required></label>`).join('')}</div>
+          <small class="muted">整轮预算同时约束主 Agent 与委派子任务。</small>
+        </section>
         <section class="panel"><div class="row"><h2>上下文预算</h2><div class="actions">
           ${Object.keys(presets).map(key=>`<button type="button" data-budget="${key}">${key}</button>`).join('')}</div></div>
           <p class="muted">按实际部署的模型窗口填写。多模型路由请使用最小窗口。预设仅用于实验。</p>
@@ -93,11 +105,12 @@ export async function runtimePanel(view, api) {
   const field = name => form.elements.namedItem(name)
   const el = id => form.querySelector('#rt-'+id)
   const mode = name => field('tool-'+name)
-  const mutable = name => ['write_file','edit_file','run_shell'].includes(name)
+  const mutable = name => ['write_file','edit_file','delete_file','rename_file','run_shell'].includes(name)
   const context = () => ({
     ...Object.fromEntries(Object.keys(budgets).map(key => [key,field(key).valueAsNumber])),
     tokenizer:field('tokenizer').value, summarizer:field('summarizer').value,
   })
+  const runBudget = () => Object.fromEntries(Object.keys(runBudgetFields).map(key => [key, field('budget-' + key).valueAsNumber]))
   for (const button of form.querySelectorAll('[data-budget]')) button.onclick = () => {
     Object.keys(budgets).forEach((key,index)=>{ field(key).value=presets[button.dataset.budget][index] })
     update()
@@ -112,6 +125,7 @@ export async function runtimePanel(view, api) {
       enabledTools:state.tools.filter(name=>mode(name).value!=='off'),
       askTools:state.tools.filter(name=>!mutable(name) && mode(name).value==='ask'),
       context:context(),
+      budget:runBudget(),
     }
   }
   function message(text, error = false) {
@@ -185,6 +199,7 @@ export async function runtimePanel(view, api) {
     for (const name of state.tools) mode(name).value = !config.enabledTools.includes(name) ? 'off'
       : mutable(name) || config.askTools.includes(name) ? 'ask' : 'allow'
     for (const [key,value] of Object.entries(config.context)) field(key).value = value
+    for (const [key,value] of Object.entries(config.budget ?? defaults.budget)) field('budget-' + key).value = value
     update()
   }
   form.oninput = update

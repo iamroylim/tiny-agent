@@ -48,13 +48,20 @@ export const shellSchema = z.strictObject({ command:z.string().trim().min(1).max
 const shellTool = { type:'function', function:{ name:'run_shell',
   description:'Propose one isolated shell command against the disposable sum.js workspace. Always requires human approval.',
   parameters:z.toJSONSchema(shellSchema) } }
+const projectShellTool = { type:'function', function:{ name:'run_shell',
+  description:'Propose one isolated shell command against a disposable copy of the project workspace (no network, no host files). Always requires human approval.',
+  parameters:z.toJSONSchema(shellSchema) } }
 const availableTools = [...tools,...teamTools,shellTool]
-export const allToolNames = [...toolNames,'search_files','write_file','update_plan','delegate_agents','run_shell'] as const
+export const allToolNames = [
+  ...toolNames,
+  'search_files', 'write_file', 'delete_file', 'rename_file', 'diff_files', 'run_project_check',
+  'update_plan', 'delegate_agents', 'run_shell',
+] as const
 
-const agentTools = [...projectTools,...tools.filter(t=>t.function.name==='load_skill'),...teamTools]
+const agentTools = [...projectTools,...tools.filter(t=>t.function.name==='load_skill'),...teamTools,projectShellTool]
 export function modelTools(enabled?: string[], project = false, personal = false) {
   if (personal) return personalTools.filter(tool=>enabled?.includes(tool.function.name))
-  if (!enabled) return project ? agentTools : tools
+  if (!enabled) return project ? agentTools.filter(t => t.function.name !== 'run_shell') : tools
   const selected = (project ? agentTools : availableTools).filter(tool => enabled.includes(tool.function.name))
   return selected.length ? selected : undefined
 }

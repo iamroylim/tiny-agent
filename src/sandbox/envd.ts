@@ -9,7 +9,7 @@ import { z } from 'zod'
 import type { Call, Result } from '../core/runtime.ts'
 import type { ProjectFiles } from '../domains/project/files.ts'
 
-type Input = { files?: ProjectFiles, runId: string, epoch: number, callId: string, source: string, call: Call, approved: boolean }
+type Input = { files?: ProjectFiles, baseFiles?: ProjectFiles, runId: string, epoch: number, callId: string, source: string, call: Call, approved: boolean }
 type Output = { files?: ProjectFiles, result: Result, source: string }
 type Request = { id: number, payload: Buffer }
 type Reply = { id: number } & ({ output: Output } | { error: string })
@@ -78,8 +78,8 @@ export function startEnvd() {
         throw new Error('Invalid call or approval.')
       }
       const { epoch, callId, source, call, approved } = input
-      const payload = serialize({ files:input.files, runId: input.runId.toLowerCase(), epoch, callId, source, call, approved })
-      if (input.files && payload.length > 5 * 1024 * 1024) throw new Error('Project exceeds IPC limit.')
+      const payload = serialize({ files:input.files, baseFiles:input.baseFiles, runId: input.runId.toLowerCase(), epoch, callId, source, call, approved })
+      if (input.files && payload.length > 10 * 1024 * 1024) throw new Error('Project exceeds IPC limit.')
       if (!input.files && payload.length > 64 * 1024) throw new Error('envd request exceeds 64 KiB.')
       if (pending.size >= 16) throw new Error('Too many pending envd requests.')
       return new Promise((resolve, reject) => {
@@ -117,10 +117,10 @@ if (process.send && process.argv[1] === entry && process.argv[2] === '--envd') {
   const runs = new Map<string, { epoch: number, calls: Map<string, Cached> }>()
   let cached = 0
 
-  async function runTool({ call, source, approved, files }: Input): Promise<Output> {
+  async function runTool({ call, source, approved, files, baseFiles }: Input): Promise<Output> {
     if (files) {
       const { executeProjectTool } = await import('../domains/project/files.ts')
-      return { ...await executeProjectTool(files,call,approved,abort.signal), source:'' }
+      return { ...await executeProjectTool(files,call,approved,abort.signal,baseFiles), source:'' }
     }
     const root = mkdtempSync(join(process.cwd(), 'call-'))
     const file = join(root, 'sum.js')

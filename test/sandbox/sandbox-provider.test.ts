@@ -5,7 +5,7 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { runShell, shellAvailable } from '../../src/sandbox/index.ts'
+import { projectShellAvailable, runProjectShell, runShell, shellAvailable } from '../../src/sandbox/index.ts'
 import { materialize } from '../../src/sandbox/workspace.ts'
 
 const input = { command: 'printf ready', source: 'const value = 1;\n', sessionId: 'session/A', runId: 'run/A', epoch: 1, callId: 'run/A/1' }
@@ -124,6 +124,53 @@ test('parallel Seatbelt epochs use private copies and abort discards candidate w
     command: 'exec /bin/cat sum.js' })
   assert.equal(published.stdout, candidate.source)
   assert.deepEqual((await readdir(versions)).sort(), [hash(input.source) + '.js', hash(candidate.source) + '.js'].sort())
+})
+
+test('Seatbelt multi-file project shell runs node --test on TS, returns validated edits, and blocks host/network/symlinks', { skip: !mac }, async t => {
+  sandboxEnv(t, 'seatbelt')
+  assert.equal(projectShellAvailable(), true)
+  const outside = await mkdtemp(join(tmpdir(), 'tiny-proj-outside-'))
+  t.after(() => rm(outside, { recursive: true, force: true }))
+  const secret = join(outside, 'secret.txt')
+  await writeFile(secret, 'host-secret')
+  let connections = 0
+  const srv = createServer(socket => { connections++; socket.destroy() })
+  await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve))
+  t.after(() => srv.close())
+  const addr = srv.address()
+  assert.ok(addr && typeof addr !== 'string')
+
+  const files = {
+    'package.json': JSON.stringify({ type: 'module' }),
+    'src/math.ts': 'export function mul(a: number, b: number): number { return a * b }\n',
+    'test/math.test.ts': "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { mul } from '../src/math.ts'\ntest('mul', () => assert.equal(mul(3, 4), 12))\n",
+  }
+  const base = { sessionId: 'session/P', runId: 'run/P', epoch: 1, callId: 'run/P/1', files }
+  const testRun = await runProjectShell({ ...base, command: 'node --test test/math.test.ts' })
+  assert.equal(testRun.exitCode, 0, testRun.stderr)
+  assert.deepEqual(testRun.files, files)
+
+  const edited = await runProjectShell({ ...base, command: "printf 'notes\\n' > README.md" })
+  assert.equal(edited.exitCode, 0)
+  assert.equal(edited.files['README.md'], 'notes\n')
+
+  // Host read and network access remain blocked in project Seatbelt profile.
+  const hostRead = await runProjectShell({ ...base, command: '/bin/cat ' + JSON.stringify(secret) })
+  assert.notEqual(hostRead.exitCode, 0)
+  assert.equal(hostRead.stdout, '')
+  const net = await runProjectShell({
+    ...base,
+    command: `node -e "fetch('http://127.0.0.1:${addr.port}').then(()=>process.exit(0),()=>process.exit(42))"`,
+  })
+  assert.equal(net.exitCode, 42)
+  assert.equal(connections, 0)
+
+  // Forbidden files (.env) or symlinks created inside workspace are rejected on readback.
+  await assert.rejects(runProjectShell({ ...base, command: "printf 'SECRET=1' > .env" }), /Invalid project file path/)
+  await assert.rejects(
+    runProjectShell({ ...base, command: `node -e "import('node:fs').then(fs => fs.symlinkSync('package.json', 'link.json'))"` }),
+    /Symbolic links/,
+  )
 })
 
 test('deployed Firecracker round trips via guest vsock and destroys finished or cancelled VMs', {

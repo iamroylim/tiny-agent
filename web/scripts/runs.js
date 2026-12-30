@@ -57,7 +57,7 @@ async function loadDefaults() {
     if (request !== settingsRequest) return;
     runtime = next;
     const { config, revision } = runtime;
-    const locked = config.permission === 'read-only' || !config.enabledTools.some(t=>['edit_file','write_file','run_shell'].includes(t));
+    const locked = config.permission === 'read-only' || !config.enabledTools.some(t=>['edit_file','write_file','delete_file','rename_file','run_shell'].includes(t));
     $('permission').disabled = locked;
     $('permission').options[0].textContent = locked ? '配置限定只读' : '修改前审批';
     put('run-defaults', `v${revision} · 最多 ${config.maxSteps} 步`);
@@ -225,6 +225,18 @@ function render(view) {
   put('task-title', run.task); put('run-id', run.id); put('steps', `${run.steps} / ${run.runtime.maxSteps}`); put('epoch', run.epoch); put('model', run.model);
   put('status', labels.get(run.status) ?? run.status); $('status').dataset.state = run.status;
   put('policy', run.permission === 'read-only' ? '只读' : personal ? '写入日历前审批' : '修改前审批');
+  const verifyLabels = { passed:'已验证', failed:'验证失败', unverified:'未验证', not_required:'无需验证' };
+  const vStatus = run.verification?.status;
+  $('verify-fact').hidden = !vStatus;
+  if (vStatus) put('verify-status', verifyLabels[vStatus] ?? vStatus);
+  $('publish-fact').hidden = !run.session || !terminal(run);
+  if (run.session && terminal(run)) put('publish-status', run.published ? '已发布' : '未发布');
+  const showVerifyNote = vStatus === 'failed' || vStatus === 'unverified';
+  $('verify-note').hidden = !showVerifyNote;
+  if (showVerifyNote) {
+    $('verify-note').className = vStatus === 'failed' ? 'notice error' : 'notice muted';
+    put('verify-note', run.verification.summary || '');
+  }
   $('calendar-receipt').hidden = !personal || (!terminal(run) && !run.booking)
   if (personal) put('calendar-receipt',run.booking
     ? '日历回执 · '+run.booking.title+' · '+personalUI.personalTime(run.booking.start)+' 已添加'
@@ -245,8 +257,10 @@ function render(view) {
   $('proposal').hidden = !proposal;
   if (proposal) { put('path', proposal.path ?? proposal.tool); put('before', proposal.before); put('after', proposal.after); }
   const fileEdit = ['write_file','edit_file'].includes(proposal?.tool)
-  put('before-label',fileEdit ? '原文件' : proposal?.tool ? '范围' : '替换前');
-  put('after-label',fileEdit ? '批准后的文件' : personal && proposal?.tool==='book' ? '拟添加的日程' : proposal?.tool ? '完整参数或命令' : '拟替换为');
+  const fileDelete = proposal?.tool === 'delete_file'
+  const fileRename = proposal?.tool === 'rename_file'
+  put('before-label',fileEdit || fileDelete ? '原文件' : fileRename ? '原路径' : proposal?.tool ? '范围' : '替换前');
+  put('after-label',fileEdit ? '批准后的文件' : fileDelete ? '删除后为空' : fileRename ? '目标路径' : personal && proposal?.tool==='book' ? '拟添加的日程' : proposal?.tool ? '完整参数或命令' : '拟替换为');
   if (run.sourceUnavailable) $('allow').disabled = true;
   if (exercise) put('source', run.source ?? '检查点暂不可读。可查看轨迹、拒绝或取消，存储恢复后再批准。');
   put('action-note', view.actionError ?? '');

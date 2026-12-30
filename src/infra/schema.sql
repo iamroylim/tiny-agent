@@ -153,10 +153,34 @@ CREATE TABLE IF NOT EXISTS tiny_runtime_config (
 );
 
 ALTER TABLE tiny_runs ADD COLUMN IF NOT EXISTS single_step boolean NOT NULL DEFAULT false;
+ALTER TABLE tiny_runs ADD COLUMN IF NOT EXISTS verification jsonb;
+ALTER TABLE tiny_runs ADD COLUMN IF NOT EXISTS published boolean NOT NULL DEFAULT false;
+ALTER TABLE tiny_runs ADD COLUMN IF NOT EXISTS elapsed_ms int NOT NULL DEFAULT 0;
 ALTER TABLE tiny_dispatches ADD COLUMN IF NOT EXISTS context_report jsonb;
 ALTER TABLE tiny_dispatches ADD COLUMN IF NOT EXISTS context_payload bytea;
 ALTER TABLE tiny_dispatches ADD COLUMN IF NOT EXISTS context_key text;
 CREATE INDEX IF NOT EXISTS tiny_context_refs ON tiny_dispatches(context_key) WHERE context_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS tiny_child_runs (
+  run_id uuid NOT NULL REFERENCES tiny_runs ON DELETE CASCADE,
+  call_id text NOT NULL,
+  child_id text NOT NULL,
+  task_hash text NOT NULL,
+  status text NOT NULL,
+  answer text NOT NULL,
+  steps int NOT NULL,
+  mode text NOT NULL,
+  spans jsonb NOT NULL DEFAULT '[]',
+  calls int NOT NULL DEFAULT 0,
+  input_tokens int NOT NULL DEFAULT 0,
+  output_tokens int NOT NULL DEFAULT 0,
+  tokens int NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (run_id, call_id, child_id)
+);
+ALTER TABLE tiny_child_runs ADD COLUMN IF NOT EXISTS calls int NOT NULL DEFAULT 0;
+ALTER TABLE tiny_child_runs ADD COLUMN IF NOT EXISTS input_tokens int NOT NULL DEFAULT 0;
+ALTER TABLE tiny_child_runs ADD COLUMN IF NOT EXISTS output_tokens int NOT NULL DEFAULT 0;
 
 -- Observations are separate from recovery snapshots and never replay tool effects.
 CREATE TABLE IF NOT EXISTS tiny_debug_frames (

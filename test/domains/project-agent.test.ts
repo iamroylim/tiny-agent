@@ -158,3 +158,167 @@ test('拒绝不安全导入，离线服务拒绝 Agent，观测接口校验 ID',
     assert.equal(response.status,503)
   } finally {offline.close();offline.closeAllConnections()}
 })
+
+test('验证 · 失败检查后的虚假完成声明被拦截、不返回虚假结论且接管后也不发布', async () => {
+  const path = 'src/double.js'
+  const files = { [path]: 'function double(n) { return n + 2 }\n' }
+  const sess = session()
+  const { id } = await api('/runs', { task: '修复 double', files, session: sess, mode: 'agent' }, 201)
+  answers.push(
+    call('edit_file', { path, before: 'n + 2', after: 'n + 3' }),
+  )
+  const waiting = await execute(id, true)
+  await api(`/runs/${id}/approve`, { id: waiting.approval.id, allow: true })
+  // Check returns false, yet model claims verified repeatedly without fixing.
+  answers.push(
+    call('check_js', { path, expression: 'double(9) === 18' }),
+    { content: '已通过验证。' },
+    { content: '确实已通过验证。' },
+    { content: '完成。' },
+  )
+  const run = await execute(id)
+  assert.equal(run.turns[1].result.text, 'false')
+  assert.equal(run.verification.status, 'failed')
+  assert.equal(run.published, false)
+  assert.equal(run.session.head, null)
+  assert.doesNotMatch(run.answer, /^完成。$|^已通过验证/)
+  assert.match(run.answer, /独立验证未通过/)
+  assert.deepEqual(await api(`/runs/${id}/files?head=1`), files)
+
+  // Simulate takeover after final run.end checkpoint was saved but before release() committed.
+  await s.db.query("UPDATE tiny_runs SET status='queued', lease_until=NULL, verification=NULL, published=false WHERE id=$1", [id])
+  const recovered = await execute(id)
+  assert.equal(recovered.verification.status, 'failed')
+  assert.equal(recovered.published, false)
+  assert.equal(recovered.session.head, null)
+})
+
+test('验证 · 删除基线测试文件被拦截，仅类型检查无行为测试标记为 unverified', async () => {
+  const tsWithTest = {
+    'package.json': JSON.stringify({ type: 'module' }),
+    'src/math.ts': 'export function add(a: number, b: number): number { return a + b }\n',
+    'test/math.test.ts': "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { add } from '../src/math.ts'\ntest('add', () => assert.equal(add(1, 2), 3))\n",
+  }
+  const sess1 = session()
+  const { id: delId } = await api('/runs', { task: '改函数', files: tsWithTest, session: sess1, mode: 'agent' }, 201)
+  answers.push(call('delete_file', { path: 'test/math.test.ts' }))
+  const w1 = await execute(delId, true)
+  await api(`/runs/${delId}/approve`, { id: w1.approval.id, allow: true })
+  answers.push({ content: '已通过。' }, { content: '完成。' }, { content: '结束。' })
+  const deletedRun = await execute(delId)
+  assert.equal(deletedRun.verification.status, 'failed')
+  assert.equal(deletedRun.published, false)
+  assert.equal(deletedRun.session.head, null)
+  assert.match(deletedRun.verification.summary, /baseline_tests/)
+
+  // Replacing baseline test file with a no-assertion dummy file (same test file count) is also blocked.
+  const sessReplace = session()
+  const { id: repId } = await api('/runs', { task: '改函数', files: tsWithTest, session: sessReplace, mode: 'agent' }, 201)
+  answers.push(call('edit_file', { path: 'src/math.ts', before: 'a + b', after: 'a - b' }))
+  const wr1 = await execute(repId, true)
+  await api(`/runs/${repId}/approve`, { id: wr1.approval.id, allow: true })
+  answers.push(call('delete_file', { path: 'test/math.test.ts' }))
+  const wr2 = await execute(repId, true)
+  await api(`/runs/${repId}/approve`, { id: wr2.approval.id, allow: true })
+  answers.push(call('write_file', { path: 'test/dummy.test.ts', content: 'export {}\n' }))
+  const wr3 = await execute(repId, true)
+  await api(`/runs/${repId}/approve`, { id: wr3.approval.id, allow: true })
+  answers.push({ content: '已通过。' }, { content: '完成。' }, { content: '结束。' })
+  const replacedRun = await execute(repId)
+  assert.equal(replacedRun.verification.status, 'failed')
+  assert.equal(replacedRun.published, false)
+  assert.match(replacedRun.verification.summary, /baseline_tests/)
+
+  // Weakening a baseline test in place to a noop body while breaking code is also blocked.
+  const sessWeaken = session()
+  const { id: weakId } = await api('/runs', { task: '改函数', files: tsWithTest, session: sessWeaken, mode: 'agent' }, 201)
+  answers.push(call('edit_file', { path: 'src/math.ts', before: 'a + b', after: 'a - b' }))
+  const ww1 = await execute(weakId, true)
+  await api(`/runs/${weakId}/approve`, { id: ww1.approval.id, allow: true })
+  answers.push(call('write_file', {
+    path: 'test/math.test.ts',
+    content: "import { test } from 'node:test'\ntest('noop', () => {})\n",
+  }))
+  const ww2 = await execute(weakId, true)
+  await api(`/runs/${weakId}/approve`, { id: ww2.approval.id, allow: true })
+  answers.push({ content: '已通过。' }, { content: '完成。' }, { content: '结束。' })
+  const weakenedRun = await execute(weakId)
+  assert.equal(weakenedRun.verification.status, 'failed')
+  assert.equal(weakenedRun.published, false)
+  assert.match(weakenedRun.verification.summary, /baseline_tests/)
+
+  // TS project with NO test files: typecheck alone yields unverified (not passed).
+  const tsNoTest = {
+    'package.json': JSON.stringify({ type: 'module' }),
+    'src/helper.ts': 'export const value: number = 1\n',
+  }
+  const sess2 = session()
+  const { id: noTestId } = await api('/runs', { task: '更新常量', files: tsNoTest, session: sess2, mode: 'agent' }, 201)
+  answers.push(call('edit_file', { path: 'src/helper.ts', before: '= 1', after: '= 2' }))
+  const w2 = await execute(noTestId, true)
+  await api(`/runs/${noTestId}/approve`, { id: w2.approval.id, allow: true })
+  answers.push({ content: '已更新。' })
+  const staticOnly = await execute(noTestId)
+  assert.equal(staticOnly.verification.status, 'unverified')
+  assert.equal(staticOnly.published, true)
+})
+
+test('验证与自主纠错 · TypeScript 测试失败触发反馈纠错，通过后发布 diff 并跨 epoch 捕获记忆候选', async () => {
+  const files = {
+    'package.json': JSON.stringify({ type: 'module' }),
+    'tsconfig.json': JSON.stringify({
+      compilerOptions: {
+        target: 'es2022', module: 'nodenext', moduleResolution: 'nodenext',
+        strict: true, allowImportingTsExtensions: true, noEmit: true, skipLibCheck: true,
+      },
+    }),
+    'src/math.ts': 'export function multiply(a: number, b: number): number {\n  return a - b\n}\n',
+    'test/math.test.ts': "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { multiply } from '../src/math.ts'\ntest('multiply', () => assert.equal(multiply(3, 4), 12))\n",
+  }
+  const sess = session()
+  const { id } = await api('/runs', { task: '修复 multiply 并验证', files, session: sess, mode: 'agent' }, 201)
+  // First attempt introduces a bug and prematurely declares done.
+  answers.push(call('edit_file', { path: 'src/math.ts', before: 'a - b', after: 'a + b' }))
+  const firstWait = await execute(id, true)
+  await api(`/runs/${id}/approve`, { id: firstWait.approval.id, allow: true })
+  answers.push(
+    { content: '已修复完成。' },
+    // Receives untrusted verification diagnostics and proposes the real fix!
+    call('edit_file', { path: 'src/math.ts', before: 'a + b', after: 'a * b' }),
+  )
+  const secondWait = await execute(id, true)
+  assert.ok(sent.at(-1)?.messages.some(m => m.role === 'user' && m.content.includes('untrusted tool output')))
+  await api(`/runs/${id}/approve`, { id: secondWait.approval.id, allow: true })
+  answers.push(
+    call('run_project_check', { kind: 'test' }),
+    { content: '已修复并通过测试。' },
+  )
+  const run = await execute(id)
+  assert.equal(run.verification.status, 'passed')
+  assert.equal(run.published, true)
+  assert.equal(run.session.head, id)
+  const { diff } = await api(`/runs/${id}/diff`)
+  assert.match(diff, /-  return a - b\n\+  return a \* b/)
+  const { rows: captured } = await s.db.query(
+    'SELECT title, approved, memory_key FROM tiny_knowledge_docs WHERE memory_key LIKE $1',
+    ['project:%'],
+  )
+  assert.ok(captured.some(row => row.memory_key.startsWith('project:verified:')))
+  assert.ok(captured.every(row => row.approved === false))
+
+  // Simulate takeover after the final verification checkpoint (before release() committed session head):
+  // epoch advances past the review span's epoch, yet captureMemory still locates reviewSpanId.
+  await s.db.query('DELETE FROM tiny_memory_evidence')
+  await s.db.query("DELETE FROM tiny_knowledge_docs WHERE memory_key LIKE 'project:%'")
+  await s.db.query('UPDATE tiny_sessions SET revision=0, head_run_id=NULL WHERE id=$1', [sess.id])
+  await s.db.query("UPDATE tiny_runs SET status='queued', lease_until=NULL, published=false WHERE id=$1", [id])
+  const recovered = await execute(id)
+  assert.ok(recovered.epoch > run.epoch)
+  assert.equal(recovered.verification.status, 'passed')
+  assert.equal(recovered.published, true)
+  const { rows: recaptured } = await s.db.query(
+    'SELECT memory_key FROM tiny_knowledge_docs WHERE memory_key LIKE $1',
+    ['project:verified:%'],
+  )
+  assert.equal(recaptured.length, 1)
+})

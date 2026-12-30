@@ -9,6 +9,7 @@ import { span } from '../observability/trace.ts'
 import { routeFor, type Route } from '../llm/router.ts'
 import { Conflict, lineage, reserveSession, type SessionRef, type Base } from '../control/sessions.ts'
 import { defaults, readSettings, type RuntimeSettings } from '../control/settings.ts'
+import type { VerificationReport } from '../core/runtime.ts'
 import type { Edit } from './local-workspace.ts'
 import { personalPrompt, type PersonalContext, type PersonalInput } from '../domains/personal/agent.ts'
 import { freezePersonal } from '../domains/personal/calendar.ts'
@@ -22,9 +23,12 @@ export type Job = {
   session_id: string | null, parent_run_id: string | null, base_revision: number | null
   id: string, task: string, model: string, memory: string, epoch: number, steps: number,
   snapshot: string | null, status: string, approval: Approval | null, decision: boolean | null, answer: string | null
+  verification?: VerificationReport | null, published?: boolean, elapsed_ms?: number
   leaseDeadline?: number, leaseGuardMs?: number
 }
-export class LostLease extends Error {}
+export class LostLease extends Error {
+  name = 'LostLease'
+}
 export { Conflict }
 
 export async function migrate(db: Pool) {
@@ -182,18 +186,23 @@ export function requeue(db: Pool, job: Job) {
   })
 }
 
-export function release(db: Pool, job: Job, status: 'done' | 'failed' | 'waiting', detail: string, approval?: Approval, publish = false) {
+export function release(db: Pool, job: Job, status: 'done' | 'failed' | 'waiting', detail: string,
+  approval?: Approval, publish = false, verification?: VerificationReport) {
   return owned(db, job, async tx => {
+    let didPublish = false
     if (status === 'done' && job.session_id && publish) {
       const updated = await tx.query(`UPDATE tiny_sessions SET head_run_id=$2,revision=revision+1
         WHERE id=$1 AND revision=$3 AND head_run_id IS NOT DISTINCT FROM $4
         AND EXISTS (SELECT 1 FROM tiny_runs WHERE id=$2 AND session_id=$1 AND snapshot=$5)`,
         [job.session_id,job.id,job.base_revision,job.parent_run_id,job.snapshot])
       if (!updated.rowCount) throw new Conflict('工作区版本已变化')
+      didPublish = true
       await event(tx, job.id, 'published', '会话已发布新版本')
     }
-    await tx.query(`UPDATE tiny_runs SET status=$2,lease_until=NULL,approval=$3,decision=NULL,answer=$4
-      WHERE id=$1`, [job.id, status, approval ?? null, approval ? null : detail])
+    await tx.query(`UPDATE tiny_runs SET status=$2,lease_until=NULL,approval=$3,decision=NULL,answer=$4,
+      verification=COALESCE($5::jsonb,verification),published=published OR $6
+      WHERE id=$1`, [job.id, status, approval ?? null, approval ? null : detail,
+      verification ? JSON.stringify(verification) : null, didPublish])
     await tx.query('UPDATE tiny_attempts SET outcome=$3,ended_at=now() WHERE run_id=$1 AND epoch=$2', [job.id, job.epoch, status])
     await event(tx, job.id, status, approval ? '等待确认 ' + approval.path : status === 'done' ? '本轮已结束' : detail)
   })

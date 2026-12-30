@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { gateway } from '../../src/llm/gateway.ts'
+import { readOpenAIStream } from '../../src/llm/openai-stream.ts'
 
 const context = { task: 'Fix sum.', memory: '', turns: [] }
 const bytes = new TextEncoder()
@@ -84,12 +85,11 @@ test('OpenAI accepts a JSON response to a stream request with one HTTP attempt',
   assert.equal(requests, 1)
 })
 
-test('OpenAI rejects incomplete, malformed or oversized streams without returning tools or usage', async () => {
+test('OpenAI rejects incomplete, malformed or oversized streams without returning tools or unbilled usage', async () => {
   const tool = { index: 0, id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{}' } }
   const toolChunk = (call: object) => chunk({ tool_calls: [call] })
-  const usage = event({ choices: [], usage: { prompt_tokens: 1, completion_tokens: 2 } })
   const cases: [BodyInit, RegExp][] = [
-    [toolChunk(tool) + finishTool + usage, /ended before completion/],
+    [toolChunk(tool) + finishTool, /ended before completion/],
     [toolChunk(tool) + finishTool + 'data: [DONE]\n', /ended before completion/],
     [chunk({ content: 'partial' }) + chunk({}, 'length') + done, /incomplete/],
     [chunk({}, 'content_filter') + done, /incomplete/],
@@ -120,6 +120,55 @@ test('OpenAI rejects incomplete, malformed or oversized streams without returnin
     await assert.rejects(decide(context), error)
     assert.equal(requests, 1)
   }
+
+  // When the provider explicitly reports usage before EOF, unclosed reasoning, oversized answer, error event/finish, malformed trailing usage, or reset, bill it once.
+  const billed: unknown[] = []
+  const usageFrame = event({ choices: [], usage: { prompt_tokens: 80, completion_tokens: 40 } })
+  for (const [wire, error] of [
+    [toolChunk(tool) + finishTool + usageFrame, /ended before completion/],
+    [chunk({ content: '<think>unclosed' }) + stop + usageFrame + done, /not closed/],
+    [chunk({ content: 'x'.repeat(262_144) }) + chunk({ content: 'overflow' }) + stop + usageFrame + done, /too large/],
+    [chunk({}, 'error') + usageFrame + event({ choices: [], usage: 'malformed' }) +
+      event({ choices: [], usage: { prompt_tokens: 'malformed', completion_tokens: 40 } }) + done, /OpenAI-compatible stream error/],
+    [`event: error\ndata: ${JSON.stringify({ error: 'boom', usage: { prompt_tokens: 80, completion_tokens: 40 } })}\n\n` + done, /OpenAI-compatible stream error/],
+  ] as [BodyInit, RegExp][]) {
+    const decide = gateway('openai:local', {
+      delta(text) { assert.notEqual(text, 'overflow') },
+      usage: u => billed.push(u),
+    }, async () => sse(wire))
+    await assert.rejects(decide(context), error)
+  }
+  let pulled = 0
+  const resetDecide = gateway('openai:local', {
+    delta() {},
+    usage: u => billed.push(u),
+  }, async () => sse(new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (pulled++ === 0) controller.enqueue(bytes.encode(chunk({ content: 'hi' }) + usageFrame))
+      else controller.error(new Error('connection reset'))
+    },
+  }, { highWaterMark: 0 })))
+  await assert.rejects(resetDecide(context), /connection reset/)
+  assert.deepEqual(billed, [
+    { input: 80, output: 40 },
+    { input: 80, output: 40 },
+    { input: 80, output: 40 },
+    { input: 80, output: 40 },
+    { input: 80, output: 40 },
+    { input: 80, output: 40 },
+  ])
+
+  // Total-only usage update merges total_tokens while preserving previously valid prompt/completion counts.
+  const merged = await readOpenAIStream(
+    sse(
+      chunk({ content: 'ok' }) + stop +
+      event({ choices: [], usage: { prompt_tokens: 80, completion_tokens: 40, total_tokens: 120 } }) +
+      event({ choices: [], usage: { total_tokens: 125 } }) + done,
+    ),
+    () => {},
+    new AbortController().signal,
+  )
+  assert.deepEqual(merged.usage, { prompt_tokens: 80, completion_tokens: 40, total_tokens: 125 })
 })
 
 test('OpenAI aborts a stalled SSE body or a stream being forwarded', { timeout: 5000 }, async () => {
