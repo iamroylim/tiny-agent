@@ -8,14 +8,51 @@ import { freshProjectWorkspace, freshWorkspace, readProjectWorkspace, readSource
 
 const launcher = '/usr/bin/bwrap'
 
+let cachedBwrap: { available: boolean, mountProc: boolean } | undefined
+
+function probeBwrap(): { available: boolean, mountProc: boolean } {
+  if (cachedBwrap !== undefined) return cachedBwrap
+  if (process.platform !== 'linux' || process.getuid?.() === 0) {
+    return cachedBwrap = { available: false, mountProc: false }
+  }
+  const nodeReal = realpathSync(process.execPath)
+  const nodePrefix = resolve(dirname(nodeReal), '..')
+  const common = [
+    '--unshare-all',
+    '--die-with-parent',
+    '--new-session',
+    '--clearenv',
+    '--dev', '/dev',
+    '--tmpfs', '/tmp',
+    '--ro-bind-try', '/usr', '/usr',
+    '--ro-bind-try', '/bin', '/bin',
+    '--ro-bind-try', '/lib', '/lib',
+    '--ro-bind-try', '/lib64', '/lib64',
+    '--ro-bind-try', '/etc', '/etc',
+    '--ro-bind', nodePrefix, nodePrefix,
+  ]
+  const withProc = spawnSync(launcher, [...common, '--proc', '/proc', '--', nodeReal, '-e', ''], {
+    env: {}, stdio: 'ignore', timeout: 2_000, killSignal: 'SIGKILL',
+  })
+  if (withProc.status === 0) return cachedBwrap = { available: true, mountProc: true }
+  // Hardened containers mask subpaths of /proc so unprivileged userns cannot mount a fresh procfs;
+  // omit /proc completely inside the sandbox when Node runs cleanly without it.
+  const withoutProc = spawnSync(launcher, [...common, '--', nodeReal, '-e', ''], {
+    env: {}, stdio: 'ignore', timeout: 2_000, killSignal: 'SIGKILL',
+  })
+  if (withoutProc.status === 0) return cachedBwrap = { available: true, mountProc: false }
+  return cachedBwrap = { available: false, mountProc: false }
+}
+
 function baseArgs(root: string, readOnlyDirs: string[], allowWrite: boolean) {
+  const { mountProc } = probeBwrap()
   const args = [
     '--unshare-all',
     '--die-with-parent',
     '--new-session',
     '--clearenv',
     '--dev', '/dev',
-    '--proc', '/proc',
+    ...(mountProc ? ['--proc', '/proc'] : []),
     '--tmpfs', '/tmp',
   ]
   for (const dir of ['/usr', '/bin', '/lib', '/lib64', '/etc']) {
@@ -28,16 +65,8 @@ function baseArgs(root: string, readOnlyDirs: string[], allowWrite: boolean) {
   return args
 }
 
-let cachedBwrap: boolean | undefined
 export function bwrapAvailable() {
-  if (cachedBwrap !== undefined) return cachedBwrap
-  if (process.platform !== 'linux' || process.getuid?.() === 0) return cachedBwrap = false
-  const probe = spawnSync(launcher, [
-    '--unshare-all', '--die-with-parent', '--ro-bind-try', '/usr', '/usr',
-    '--ro-bind-try', '/bin', '/bin', '--ro-bind-try', '/lib', '/lib', '--ro-bind-try', '/lib64', '/lib64',
-    '--', '/bin/true',
-  ], { env: {}, stdio: 'ignore', timeout: 1_500, killSignal: 'SIGKILL' })
-  return cachedBwrap = probe.status === 0
+  return probeBwrap().available
 }
 
 export async function runBwrapExec(
