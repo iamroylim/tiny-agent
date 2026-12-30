@@ -1,0 +1,175 @@
+<svg viewBox="0 0 920 618" width="920" height="618" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Tiny Agent 宏观架构图">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .font { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .h1 { font-size: 16px; font-weight: 700; fill: #f0f6fc; }
+      .h2 { font-size: 13.5px; font-weight: 700; fill: #f0f6fc; }
+      .sub { font-size: 11px; fill: #8b949e; }
+      .sub-hi { font-size: 11px; fill: #c9d1d9; }
+      .badge { font-size: 10px; font-weight: 700; }
+      .edge { font-size: 10.5px; font-weight: 600; fill: #c9d1d9; }
+      .layer { font-size: 10.5px; font-weight: 700; fill: #8b949e; letter-spacing: 0.05em; }
+    </style>
+    <marker id="a-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38bdf8" />
+    </marker>
+    <marker id="a-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#58a6ff" />
+    </marker>
+    <marker id="a-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#bc8cff" />
+    </marker>
+    <marker id="a-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#f0b429" />
+    </marker>
+    <marker id="a-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#3fb950" />
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="920" height="618" rx="16" class="bg" stroke="#30363d" stroke-width="1.5" />
+
+  <!-- Header -->
+  <rect x="24" y="18" width="28" height="20" rx="10" fill="#1f6feb" fill-opacity="0.22" />
+  <text x="38" y="31.5" text-anchor="middle" class="mono badge" fill="#58a6ff">01</text>
+  <text x="62" y="33" class="font h1">Tiny Agent · 控制面 / 状态枢纽 / 执行面解耦架构</text>
+
+  <!-- Legend -->
+  <line x1="590" y1="28" x2="612" y2="28" stroke="#8b949e" stroke-width="2" />
+  <text x="618" y="32" class="font sub">强一致 / 必经链路</text>
+  <line x1="728" y1="28" x2="750" y2="28" stroke="#f0b429" stroke-width="2" stroke-dasharray="5 3" />
+  <text x="756" y="32" class="font sub">可选加速（可无损降级）</text>
+
+  <!-- State Hub Grouping Zone -->
+  <rect x="24" y="180" width="872" height="150" rx="14" fill="#161b22" fill-opacity="0.55" stroke="#30363d" stroke-dasharray="5 4" stroke-width="1.2" />
+  <rect x="190" y="170" width="236" height="20" rx="10" fill="#0d1117" stroke="#30363d" stroke-width="1" />
+  <text x="308" y="183.5" text-anchor="middle" class="font layer">状态与信号三件套 · Control 与 Worker 零直连</text>
+
+  <!-- ===== EDGES (ZERO CROSSINGS) ===== -->
+  <!-- Client <-> Control -->
+  <line x1="230" y1="90" x2="368" y2="90" stroke="#38bdf8" stroke-width="1.8" marker-start="url(#a-cyan)" marker-end="url(#a-cyan)" />
+  <rect x="242" y="69" width="114" height="17" rx="5" fill="#0d1117" />
+  <text x="299" y="81" text-anchor="middle" class="font edge" fill="#38bdf8">HTTP 提交 / 审批</text>
+  <rect x="248" y="95" width="102" height="16" rx="5" fill="#0d1117" />
+  <text x="299" y="106.5" text-anchor="middle" class="font sub">SSE 流式推送</text>
+
+  <!-- Control <-> PostgreSQL -->
+  <path d="M 398 128 L 398 144 Q 398 150 392 150 L 166 150 Q 160 150 160 156 L 160 200"
+        fill="none" stroke="#58a6ff" stroke-width="1.8" marker-start="url(#a-blue)" marker-end="url(#a-blue)" />
+  <rect x="180" y="139" width="186" height="21" rx="10.5" fill="#0d1117" stroke="#58a6ff" stroke-opacity="0.45" stroke-width="1" />
+  <text x="273" y="153" text-anchor="middle" class="font edge">幂等写入 · 状态机 · 读事件</text>
+
+  <!-- Control <-> S3/OSS -->
+  <line x1="468" y1="128" x2="468" y2="200" stroke="#bc8cff" stroke-width="1.8" marker-start="url(#a-purple)" marker-end="url(#a-purple)" />
+  <rect x="394" y="139" width="148" height="21" rx="10.5" fill="#0d1117" stroke="#bc8cff" stroke-opacity="0.45" stroke-width="1" />
+  <text x="468" y="153" text-anchor="middle" class="font edge">审批校验 · 60s 孤儿 GC</text>
+
+  <!-- Control <-> Redis -->
+  <line x1="756" y1="128" x2="756" y2="200" stroke="#f0b429" stroke-width="1.8" stroke-dasharray="5 3.5" marker-start="url(#a-amber)" marker-end="url(#a-amber)" />
+  <rect x="666" y="139" width="180" height="21" rx="10.5" fill="#0d1117" stroke="#f0b429" stroke-opacity="0.5" stroke-width="1" />
+  <text x="756" y="153" text-anchor="middle" class="font edge" fill="#f0b429">Pub/Sub 唤醒 · 收流式 delta</text>
+
+  <!-- PostgreSQL <-> Worker Pool -->
+  <line x1="160" y1="318" x2="160" y2="378" stroke="#58a6ff" stroke-width="1.8" marker-start="url(#a-blue)" marker-end="url(#a-blue)" />
+  <rect x="38" y="338" width="244" height="21" rx="10.5" fill="#0d1117" stroke="#58a6ff" stroke-opacity="0.45" stroke-width="1" />
+  <text x="160" y="352" text-anchor="middle" class="font edge">SKIP LOCKED 认领 · 租约 · epoch 切指针</text>
+
+  <!-- S3/OSS <-> Worker Pool -->
+  <line x1="460" y1="318" x2="460" y2="378" stroke="#bc8cff" stroke-width="1.8" marker-start="url(#a-purple)" marker-end="url(#a-purple)" />
+  <rect x="366" y="338" width="188" height="21" rx="10.5" fill="#0d1117" stroke="#bc8cff" stroke-opacity="0.45" stroke-width="1" />
+  <text x="460" y="352" text-anchor="middle" class="font edge">读写不可变快照 (.json.gz)</text>
+
+  <!-- Redis <-> Worker Pool -->
+  <line x1="756" y1="318" x2="756" y2="378" stroke="#f0b429" stroke-width="1.8" stroke-dasharray="5 3.5" marker-start="url(#a-amber)" marker-end="url(#a-amber)" />
+  <rect x="666" y="338" width="180" height="21" rx="10.5" fill="#0d1117" stroke="#f0b429" stroke-opacity="0.5" stroke-width="1" />
+  <text x="756" y="352" text-anchor="middle" class="font edge" fill="#f0b429">毫秒级唤醒 · 推流式 Token</text>
+
+  <!-- Worker Pool <-> Model Gateway -->
+  <line x1="234" y1="472" x2="234" y2="512" stroke="#3fb950" stroke-width="1.8" marker-start="url(#a-green)" marker-end="url(#a-green)" />
+  <rect x="118" y="481" width="232" height="20" rx="10" fill="#0d1117" stroke="#3fb950" stroke-opacity="0.45" stroke-width="1" />
+  <text x="234" y="494.5" text-anchor="middle" class="font edge">事务外调用 · 预算编译 · 路由降级</text>
+
+  <!-- Worker Pool <-> Sandbox -->
+  <line x1="684" y1="472" x2="684" y2="512" stroke="#3fb950" stroke-width="1.8" marker-start="url(#a-green)" marker-end="url(#a-green)" />
+  <rect x="568" y="481" width="232" height="20" rx="10" fill="#0d1117" stroke="#3fb950" stroke-opacity="0.45" stroke-width="1" />
+  <text x="684" y="494.5" text-anchor="middle" class="font edge">按需拉起 · 强绑定 (runId, epoch)</text>
+
+  <!-- ===== NODES ===== -->
+  <!-- Client -->
+  <rect x="28" y="52" width="198" height="74" rx="12" fill="#161b22" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.3" />
+  <text x="44" y="76" class="font h2">控制台 / API 客户端</text>
+  <text x="44" y="96" class="font sub">提交 · 审批 · 暂停 · 撤销</text>
+  <text x="44" y="112" class="font sub">运行透视 · Trace · 三维调试</text>
+
+  <!-- Control Plane -->
+  <rect x="372" y="52" width="520" height="74" rx="12" fill="#132232" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1.4" />
+  <rect x="388" y="64" width="84" height="18" rx="6" fill="#38bdf8" fill-opacity="0.18" />
+  <text x="430" y="76.5" text-anchor="middle" class="font badge" fill="#38bdf8">无状态控制面</text>
+  <text x="482" y="77.5" class="font h2">Control Plane</text>
+  <text x="876" y="76.5" text-anchor="end" class="mono sub">src/control/server.ts</text>
+  <text x="388" y="97" class="font sub-hi">Idempotency-Key 幂等接单 · 冻结本轮配置、引导文档与检索快照</text>
+  <text x="388" y="113" class="font sub">SSE 断点续传（Last-Event-ID）· Git 式会话版本链 · 后台孤儿对象 GC</text>
+
+  <!-- PostgreSQL -->
+  <rect x="38" y="204" width="252" height="110" rx="12" fill="#131e32" stroke="#58a6ff" stroke-width="1.8" />
+  <text x="54" y="228" class="font h2">PostgreSQL</text>
+  <rect x="200" y="213" width="76" height="18" rx="6" fill="#58a6ff" fill-opacity="0.2" />
+  <text x="238" y="225.5" text-anchor="middle" class="font badge" fill="#58a6ff">唯一真相源</text>
+  <text x="54" y="250" class="font sub-hi">• 任务状态机 &amp; 会话头指针</text>
+  <text x="54" y="267" class="font sub-hi">• SKIP LOCKED 队列 + 部分索引</text>
+  <text x="54" y="284" class="font sub-hi">• epoch 栅栏令牌、租约与 Trace</text>
+  <text x="54" y="302" class="mono sub">src/infra/db.ts · schema.sql</text>
+
+  <!-- OSS / S3 -->
+  <rect x="334" y="204" width="252" height="110" rx="12" fill="#1f1630" stroke="#bc8cff" stroke-opacity="0.85" stroke-width="1.5" />
+  <text x="350" y="228" class="font h2">S3 / 阿里云 OSS</text>
+  <rect x="496" y="213" width="76" height="18" rx="6" fill="#bc8cff" fill-opacity="0.2" />
+  <text x="534" y="225.5" text-anchor="middle" class="font badge" fill="#bc8cff">不可变存储</text>
+  <text x="350" y="250" class="font sub-hi">• gzip 压缩断点与工作区快照</text>
+  <text x="350" y="267" class="font sub-hi">• 超 32 KiB 模型上下文自动卸载</text>
+  <text x="350" y="284" class="font sub-hi">• 严格禁止覆盖 (IfNoneMatch)</text>
+  <text x="350" y="302" class="mono sub">src/infra/objects.ts · oss.ts</text>
+
+  <!-- Redis -->
+  <rect x="630" y="204" width="252" height="110" rx="12" fill="#241c0d" stroke="#f0b429" stroke-width="1.5" stroke-dasharray="6 3.5" />
+  <text x="646" y="228" class="font h2">Redis</text>
+  <rect x="784" y="213" width="84" height="18" rx="6" fill="#f0b429" fill-opacity="0.2" />
+  <text x="826" y="225.5" text-anchor="middle" class="font badge" fill="#f0b429">可选 · 可降级</text>
+  <text x="646" y="250" class="font sub-hi">• Pub/Sub：wake 与 cancel 信号</text>
+  <text x="646" y="267" class="font sub-hi">• 跨进程流式打字机 Token 转发</text>
+  <text x="646" y="284" class="font sub-hi">• 短期 Stream (TTL 300s 不落盘)</text>
+  <text x="646" y="302" class="mono sub">src/infra/bus.ts (PG 轮询兜底)</text>
+
+  <!-- Worker Pool (Stacked Replicas) -->
+  <rect x="38" y="374" width="854" height="90" rx="13" fill="#161b22" stroke="#6e7681" stroke-opacity="0.45" stroke-width="1" />
+  <rect x="28" y="381" width="854" height="90" rx="13" fill="#151b30" stroke="#79c0ff" stroke-opacity="0.65" stroke-width="1.5" />
+  <rect x="44" y="392" width="118" height="18" rx="6" fill="#79c0ff" fill-opacity="0.18" />
+  <text x="103" y="404.5" text-anchor="middle" class="font badge" fill="#79c0ff">无状态执行面 × N</text>
+  <text x="172" y="405.5" class="font h2">Worker Pool（多槽位并发 · 优雅停机让渡 · 水平扩展）</text>
+  <text x="866" y="404.5" text-anchor="end" class="mono sub">src/worker/ · src/core/</text>
+
+  <rect x="44" y="420" width="402" height="39" rx="8" fill="#0d1117" stroke="#30363d" stroke-width="1" />
+  <text x="58" y="436" class="font edge" fill="#f0f6fc">Harness 基础设施胶水层</text>
+  <text x="58" y="451" class="font sub">5s 租约心跳 · Jitter 轮询 · 租约余量守卫 · SIGTERM 主动让渡</text>
+
+  <rect x="462" y="420" width="404" height="39" rx="8" fill="#0d1117" stroke="#30363d" stroke-width="1" />
+  <text x="476" y="436" class="font edge" fill="#f0f6fc">Runtime 纯状态机循环（runLoop）</text>
+  <text x="476" y="451" class="font sub">pending 断点恢复 · 先扣步数再决策 · 重复/停滞防死循环熔断</text>
+
+  <!-- Model Gateway -->
+  <rect x="28" y="516" width="414" height="84" rx="12" fill="#0f2318" stroke="#3fb950" stroke-opacity="0.65" stroke-width="1.3" />
+  <text x="44" y="538" class="font h2">Model Gateway + Context 预算引擎</text>
+  <text x="44" y="557" class="font sub-hi">• 4 级渐进裁剪、旧工具微压缩与快照级摘要缓存</text>
+  <text x="44" y="573" class="font sub">• Ollama / OpenAI 统一流式 · 429/503 路由降级 · Zod 参数校验</text>
+  <text x="44" y="590" class="mono sub">src/llm/gateway.ts · router.ts · src/core/context.ts</text>
+
+  <!-- Sandbox -->
+  <rect x="468" y="516" width="414" height="84" rx="12" fill="#0f2318" stroke="#3fb950" stroke-opacity="0.65" stroke-width="1.3" />
+  <text x="484" y="538" class="font h2">一次性隔离沙箱 / envd</text>
+  <text x="484" y="557" class="font sub-hi">• 清空环境变量的独立子进程 + 内存工作区副本（绑定 epoch）</text>
+  <text x="484" y="573" class="font sub">• MCP stdio + QuickJS WASM · 可选 macOS Seatbelt / Firecracker</text>
+  <text x="484" y="590" class="mono sub">src/sandbox/binding.ts · envd.ts · mcp.ts</text>
+</svg>

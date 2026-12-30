@@ -22,7 +22,7 @@ Tiny Agent 是基于 Node.js 24 与 TypeScript 构建的紧凑型、面向生产
 ## 系统架构
 
 <p align="center">
-  <img src="docs/figures/architecture-overview.svg" alt="Tiny Agent 控制面、状态枢纽与执行面解耦架构" width="100%" />
+  <img src="docs/figures/architecture-overview.zh-CN.svg" alt="Tiny Agent 控制面、状态枢纽与执行面解耦架构" width="100%" />
 </p>
 
 - **Control 与 Worker 零直连 RPC** — 控制面与执行面之间无直接网络调用；所有状态协调收敛在 PostgreSQL，大体积快照卸载至 S3 / OSS，Redis 仅承担可无损降级的低延迟加速通道。
@@ -33,7 +33,7 @@ Tiny Agent 是基于 Node.js 24 与 TypeScript 构建的紧凑型、面向生产
 ### 持久化执行、断点交接与防脑裂
 
 <p align="center">
-  <img src="docs/figures/worker-lifecycle.svg" alt="Worker 调度、审批断点交接与僵尸 Worker 栅栏拦截" width="100%" />
+  <img src="docs/figures/worker-lifecycle.zh-CN.svg" alt="Worker 调度、审批断点交接与僵尸 Worker 栅栏拦截" width="100%" />
 </p>
 
 1. **重 I/O 全程置于事务外**：模型请求、沙箱调用与对象上传绝不占用数据库长事务。
