@@ -10,6 +10,29 @@ export type Decision = (Call | { answer: string }) & { reasoning?: ReasoningBloc
 export type Result = { status: 'ok' | 'denied' | 'error' | 'interrupted', text: string, editDigest?: string }
 type Pending = { id: string, call: Call, reasoning?: ReasoningBlock }
 export type Turn = Pending & { result: Result }
+export type VerificationStatus = 'passed' | 'failed' | 'unverified' | 'not_required'
+export type VerificationCheck = {
+  name: string
+  passed: boolean
+  exitCode?: number
+  output?: string
+}
+export type VerificationReport = {
+  status: VerificationStatus
+  kind: 'exercise-review' | 'project-checks' | 'personal-receipt' | 'none'
+  summary: string
+  checks: VerificationCheck[]
+  checkedAt: string
+  reviewSpanId?: string
+}
+export type BudgetUsage = {
+  calls: number
+  inputTokens: number
+  outputTokens: number
+  totalTokens: number
+  elapsedMs?: number
+}
+export type RunFeedback = { step: number, message: string }
 export type Run = {
   id: string
   task: string
@@ -19,12 +42,18 @@ export type Run = {
   turns: Turn[]
   compaction?: Compaction
   projectGuidance?: ProjectGuidance
+  feedback?: RunFeedback[]
+  repairAttempts?: number
+  budget?: BudgetUsage
+  verification?: VerificationReport
+  publishable?: boolean
   pending?: Pending
   end?: { reason: 'done' | 'repeat' | 'stalled' | 'budget', answer: string, reasoning?: ReasoningBlock }
 }
 export type Decide = (context: Pick<Run, 'task' | 'memory' | 'turns'> & {
   history?: Message[], sources?: {id:number,title:string,text:string}[], personal?: PersonalContext,
-  project?: boolean, projectReferences?: string[], summary?: string, systemPrompt?: string, enabledTools?: string[]
+  project?: boolean, projectReferences?: string[], feedback?: RunFeedback[],
+  summary?: string, systemPrompt?: string, enabledTools?: string[]
 }) => Promise<Decision>
 export type Execute = (call: Call) => Promise<Result>
 export type Event = {
@@ -55,17 +84,65 @@ function signature({ name, args }: Call) {
 
 export const defaultLimits = { maxSteps: 12, repeatLimit: 3, stallLimit: 3 }
 
+export type BeforeFinishDecision =
+  | { accept: true, answer?: string }
+  | { accept: false, feedback: string }
+  | { accept: false, finalAnswer: string }
+
+export type LoopLimits = typeof defaultLimits & {
+  returnDirect?: string[]
+  budgetExceeded?: () => string | undefined
+  beforeFinish?: (answer: string, run: Run) => Promise<BeforeFinishDecision>
+}
+
+const workspaceWriteTools = new Set(['edit_file', 'write_file', 'delete_file', 'rename_file'])
+
+function normalizeCheckOutput(text: string): string {
+  return text
+    .replaceAll('\r\n', '\n')
+    .replace(/\(\d+(?:\.\d+)?\s*m?s\)/gi, '(time)')
+    .replace(/(?:duration_ms|elapsed_ms)[:\s]+\d+(?:\.\d+)?/gi, 'duration_ms')
+    .trim()
+}
+
 export function progress(turns: Turn[]) {
   const seen = new Set<string>()
   let count = 0
+  let workspaceVersion = 'initial'
   for (const { call, result } of turns) {
-    // Equal booleans can represent distinct regression checks.
-    const check = call.name === 'check_js' && result.status === 'ok'
-      ? [call.args.path, String(call.args.expression).trim()] : null
-    // The edit receipt is constant even when the resulting file changes.
-    const evidence = call.name === 'edit_file' && result.status === 'ok' && result.editDigest
-      ? JSON.stringify(['edit_file', call.args.path, result.editDigest])
-      : JSON.stringify([check, result.status, result.text.trim().replaceAll('\r\n', '\n')])
+    // Equal booleans, empty searches, and distinct project checks can represent distinct evidence.
+    const check = result.status !== 'ok' ? null
+      : call.name === 'check_js' ? ['check_js', call.args.path, String(call.args.expression).trim()]
+      : call.name === 'search_files' ? ['search_files', call.args.path ?? '.', String(call.args.query ?? '')]
+      : call.name === 'run_shell' ? ['run_shell', String(call.args.command ?? '').trim()]
+      : null
+    // Workspace write receipts are constant even when the resulting file version changes.
+    let evidence: string
+    if (result.status === 'ok' && result.editDigest) {
+      workspaceVersion = result.editDigest
+      if (workspaceWriteTools.has(call.name)) {
+        const target = call.args.path ?? [call.args.from ?? null, call.args.to ?? null]
+        evidence = JSON.stringify(['workspace_write', target, result.editDigest])
+      } else {
+        evidence = JSON.stringify([check ?? call.name, result.editDigest, result.text.trim().replaceAll('\r\n', '\n')])
+      }
+    } else if (call.name === 'run_project_check') {
+      let stable: unknown = [call.args.kind ?? null, call.args.paths ?? null, result.status, normalizeCheckOutput(result.text)]
+      try {
+        const parsed = JSON.parse(result.text) as { kind?: unknown, passed?: unknown, exitCode?: unknown, targets?: unknown, stdout?: string, stderr?: string }
+        stable = [
+          parsed.kind ?? call.args.kind ?? null,
+          parsed.targets ?? call.args.paths ?? null,
+          parsed.passed ?? null,
+          parsed.exitCode ?? null,
+          normalizeCheckOutput(String(parsed.stdout ?? '')),
+          normalizeCheckOutput(String(parsed.stderr ?? '')),
+        ]
+      } catch { /* Fall back to normalized raw text on non-JSON error receipts. */ }
+      evidence = JSON.stringify(['run_project_check', workspaceVersion, result.status, stable])
+    } else {
+      evidence = JSON.stringify([check, result.status, result.text.trim().replaceAll('\r\n', '\n')])
+    }
     count = seen.has(evidence) ? count + 1 : 0
     seen.add(evidence)
   }
@@ -73,7 +150,7 @@ export function progress(turns: Turn[]) {
 }
 
 export async function runLoop(run: Run, decide: Decide, execute: Execute, journal: Journal,
-  replayIsolated = false, limits:typeof defaultLimits & {returnDirect?:string[]} = defaultLimits) {
+  replayIsolated = false, limits: LoopLimits = defaultLimits) {
   async function stop(reason: NonNullable<Run['end']>['reason'], answer: string, modelMs?: number, reasoning?: ReasoningBlock) {
     run.end = { reason, answer, ...(reasoning ? { reasoning } : {}) }
     await journal.save(run)
@@ -111,6 +188,8 @@ export async function runLoop(run: Run, decide: Decide, execute: Execute, journa
     if (lastTurn && limits.returnDirect?.includes(lastTurn.call.name)) return stop('done', lastTurn.result.text)
     if (progress(run.turns).count >= limits.stallLimit) return stop('stalled', `No new evidence in ${limits.stallLimit} consecutive results.`)
     if (run.steps >= limits.maxSteps) return stop('budget', `Reached the ${limits.maxSteps}-step limit.`)
+    const budgetLimit = limits.budgetExceeded?.()
+    if (budgetLimit) return stop('budget', budgetLimit)
     run.steps++
     await journal.save(run)
     await journal.observe?.('reserve')
@@ -118,6 +197,7 @@ export async function runLoop(run: Run, decide: Decide, execute: Execute, journa
     let next: Awaited<ReturnType<Decide>>
     try {
       next = await decide({ task: run.task, memory: run.memory, summary: '',
+        ...(run.feedback?.length ? { feedback: run.feedback } : {}),
         turns: run.turns.map(({id,call,result,reasoning}) => ({
           id, call, result:{status:result.status,text:result.text},
           ...(reasoning ? { reasoning } : {}),
@@ -127,7 +207,19 @@ export async function runLoop(run: Run, decide: Decide, execute: Execute, journa
       throw error
     }
     const ms = Date.now() - started
-    if ('answer' in next) return stop('done', next.answer, ms, next.reasoning)
+    if ('answer' in next) {
+      if (limits.beforeFinish) {
+        const verdict = await limits.beforeFinish(next.answer, run)
+        if (verdict.accept) return stop('done', verdict.answer ?? next.answer, ms, next.reasoning)
+        if ('finalAnswer' in verdict) return stop('done', verdict.finalAnswer, ms, next.reasoning)
+        run.repairAttempts = (run.repairAttempts ?? 0) + 1
+        ;(run.feedback ??= []).push({ step: run.steps, message: verdict.feedback })
+        await journal.save(run)
+        await journal.trace(run.id, { type: 'model', step: run.steps, status: 'repair', ms })
+        continue
+      }
+      return stop('done', next.answer, ms, next.reasoning)
+    }
 
     const call: Call = { name: next.name, args: next.args }
     const prior = limits.repeatLimit - 1

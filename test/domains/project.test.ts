@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { gunzipSync } from 'node:zlib'
 import {
-  executeProjectTool, projectDownload, projectFilesSchema, projectTools, proposeChange, type ProjectFiles,
+  applyApprovedChange, executeProjectTool, projectDownload, projectFilesSchema, projectTools, proposeChange, unifiedDiff, type ProjectFiles,
 } from '../../src/domains/project/files.ts'
 
 const KiB = 1024
@@ -53,8 +53,10 @@ test('rejects unsafe names, prototype keys, colliding entries and invalid text',
 })
 
 test('advertises strict tool schemas and rejects unknown or malformed calls', async () => {
-  assert.deepEqual(projectTools.map(({ function: fn }) => fn.name),
-    ['list_files', 'read_file', 'edit_file', 'write_file', 'search_files', 'check_js'])
+  assert.deepEqual(projectTools.map(({ function: fn }) => fn.name), [
+    'list_files', 'read_file', 'edit_file', 'write_file', 'delete_file', 'rename_file',
+    'search_files', 'diff_files', 'check_js', 'run_project_check',
+  ])
   for (const { type, function: fn } of projectTools) {
     assert.equal(type, 'function')
     assert.equal(fn.parameters.additionalProperties, false)
@@ -247,4 +249,137 @@ test('exports deterministic POSIX tar.gz with regular files, UTF-8 long paths an
   }
   assert.deepEqual(extracted, archiveFiles)
   assert.deepEqual(tar.subarray(offset), Buffer.alloc(1024))
+})
+
+test('supports gated delete_file, rename_file, unified diff_files, and isolated TypeScript run_project_check', async () => {
+  const tsProject: ProjectFiles = {
+    'package.json': JSON.stringify({ type: 'module' }),
+    'tsconfig.json': JSON.stringify({
+      compilerOptions: {
+        target: 'es2022', module: 'nodenext', moduleResolution: 'nodenext',
+        strict: true, allowImportingTsExtensions: true, noEmit: true, skipLibCheck: true,
+      },
+    }),
+    'src/math.ts': 'export function add(a: number, b: number): number {\n  return a + b\n}\n',
+    'src/old.txt': 'obsolete\n',
+    'test/math.test.ts': [
+      "import { test } from 'node:test'",
+      "import assert from 'node:assert/strict'",
+      "import { add } from '../src/math.ts'",
+      "test('add', () => { assert.equal(add(2, 3), 5) })",
+    ].join('\n'),
+  }
+
+  // delete_file requires approval and produces digest + clean diff
+  const delCall = { name: 'delete_file', args: { path: 'src/old.txt' } }
+  assert.deepEqual(proposeChange(tsProject, delCall), { path: 'src/old.txt', before: 'obsolete\n', after: '' })
+  assert.equal((await executeProjectTool(tsProject, delCall, false)).result.status, 'denied')
+  const afterDel = await executeProjectTool(tsProject, delCall, true)
+  assert.equal(afterDel.result.status, 'ok')
+  assert.ok(afterDel.result.editDigest)
+  assert.equal(afterDel.files['src/old.txt'], undefined)
+  assert.deepEqual(applyApprovedChange(tsProject, delCall), afterDel.files)
+
+  // rename_file requires approval, blocks overwriting existing paths, and preserves content
+  const renameConflict = { name: 'rename_file', args: { from: 'src/math.ts', to: 'package.json' } }
+  assert.ok('error' in proposeChange(afterDel.files, renameConflict))
+  const renameCall = { name: 'rename_file', args: { from: 'src/math.ts', to: 'src/calc.ts' } }
+  assert.equal((await executeProjectTool(afterDel.files, renameCall, false)).result.status, 'denied')
+  const afterRename = await executeProjectTool(afterDel.files, renameCall, true)
+  assert.equal(afterRename.result.status, 'ok')
+  assert.equal(afterRename.files['src/math.ts'], undefined)
+  assert.equal(afterRename.files['src/calc.ts'], tsProject['src/math.ts'])
+
+  // diff_files emits standard unified diff relative to base files
+  const diffResult = await executeProjectTool(afterRename.files, { name: 'diff_files', args: {} }, false, undefined, tsProject)
+  assert.equal(diffResult.result.status, 'ok')
+  assert.match(diffResult.result.text, /--- a\/src\/old\.txt\n\+\+\+ \/dev\/null/)
+  assert.match(diffResult.result.text, /--- \/dev\/null\n\+\+\+ b\/src\/calc\.ts/)
+  assert.equal(unifiedDiff(tsProject, tsProject), 'No changes.')
+
+  // run_project_check executes multi-file TypeScript tests and typecheck in isolation
+  const typeOk = await executeProjectTool(tsProject, { name: 'run_project_check', args: { kind: 'typecheck' } }, false)
+  assert.equal(typeOk.result.status, 'ok', typeOk.result.text)
+  const testOk = await executeProjectTool(tsProject, { name: 'run_project_check', args: { kind: 'test' } }, false)
+  assert.equal(testOk.result.status, 'ok', testOk.result.text)
+
+  // Broken TypeScript fails both typecheck and test cleanly without mutating files
+  const broken: ProjectFiles = {
+    ...tsProject,
+    'src/math.ts': 'export function add(a: number, b: number): number {\n  return "bad"\n}\n',
+  }
+  const typeFail = await executeProjectTool(broken, { name: 'run_project_check', args: { kind: 'typecheck' } }, false)
+  assert.equal(typeFail.result.status, 'error')
+  assert.match(typeFail.result.text, /TS2322/)
+  const testFail = await executeProjectTool(broken, { name: 'run_project_check', args: { kind: 'test' } }, false)
+  assert.equal(testFail.result.status, 'error')
+
+  // Sandbox blocks reading host files outside workspace
+  const escapeAttempt: ProjectFiles = {
+    'package.json': JSON.stringify({ type: 'module' }),
+    'test/escape.test.ts': [
+      "import { test } from 'node:test'",
+      "import { readFileSync } from 'node:fs'",
+      "test('escape', () => { readFileSync('/etc/hosts', 'utf8') })",
+    ].join('\n'),
+  }
+  const blocked = await executeProjectTool(escapeAttempt, { name: 'run_project_check', args: { kind: 'test' } }, false)
+  assert.equal(blocked.result.status, 'error')
+
+  // tsconfig with inline // comments and local path aliases works; unsupported/escaping options fail explicitly.
+  const aliasProject: ProjectFiles = {
+    'package.json': JSON.stringify({ type: 'module' }),
+    'tsconfig.json': `{
+      // Inline comment supported by TypeScript JSONC
+      "compilerOptions": {
+        "target": "es2022",
+        "module": "nodenext",
+        "moduleResolution": "nodenext",
+        "strict": true,
+        "allowImportingTsExtensions": true,
+        "noEmit": true,
+        "baseUrl": ".",
+        "paths": { "@/*": ["src/*"] }, // trailing comma
+      }
+    }`,
+    'src/math.ts': 'export function inc(n: number): number { return n + 1 }\n',
+    'src/app.ts': "import { inc } from '@/math.ts'\nexport const two: number = inc(1)\n",
+  }
+  const aliasOk = await executeProjectTool(aliasProject, { name: 'run_project_check', args: { kind: 'typecheck' } }, false)
+  assert.equal(aliasOk.result.status, 'ok', aliasOk.result.text)
+  const badConfig = await executeProjectTool({
+    ...aliasProject,
+    'tsconfig.json': JSON.stringify({ extends: '../host.json', compilerOptions: {} }),
+  }, { name: 'run_project_check', args: { kind: 'typecheck' } }, false)
+  assert.equal(badConfig.result.status, 'error')
+  assert.match(badConfig.result.text, /Unsupported tsconfig\.json option: extends/)
+
+  // Empty test file with zero registered tests fails; failing test.todo alongside a passing test succeeds.
+  const emptyTest = await executeProjectTool({
+    'package.json': JSON.stringify({ type: 'module' }),
+    'test/empty.test.ts': 'export {}\n',
+  }, { name: 'run_project_check', args: { kind: 'test' } }, false)
+  assert.equal(emptyTest.result.status, 'error')
+  assert.match(emptyTest.result.text, /No passing tests were executed/)
+  const withTodo = await executeProjectTool({
+    'package.json': JSON.stringify({ type: 'module' }),
+    'test/todo.test.ts': "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\ntest('real', () => assert.equal(1, 1))\ntest.todo('later', () => assert.fail())\n",
+  }, { name: 'run_project_check', args: { kind: 'test' } }, false)
+  assert.equal(withTodo.result.status, 'ok', withTodo.result.text)
+
+  // Mixed test naming (test/*.test.mjs alongside test/regression.mjs) discovers both files without dropping either.
+  const mixed = await executeProjectTool({
+    'package.json': JSON.stringify({ type: 'module' }),
+    'test/smoke.test.mjs': "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\ntest('smoke', () => assert.equal(1, 1))\n",
+    'test/regression.mjs': "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\ntest('reg', () => assert.equal(1, 2))\n",
+  }, { name: 'run_project_check', args: { kind: 'test' } }, false)
+  assert.equal(mixed.result.status, 'error')
+
+  // unifiedDiff preserves trailing-newline-only, CRLF-only, and append-after-unterminated-EOF edits.
+  const nlDiff = unifiedDiff({ 'a.txt': 'hello' }, { 'a.txt': 'hello\n' })
+  assert.match(nlDiff, /\\ No newline at end of file/)
+  const crlfDiff = unifiedDiff({ 'a.txt': 'hello\n' }, { 'a.txt': 'hello\r\n' })
+  assert.match(crlfDiff, /-hello\n\+hello\r/)
+  const appendUnterminated = unifiedDiff({ 'a.txt': 'one' }, { 'a.txt': 'one\ntwo\n' })
+  assert.match(appendUnterminated, /-one\n\\ No newline at end of file\n\+one\n\+two/)
 })

@@ -199,7 +199,11 @@ async function* streamLines(res: Response, signal: AbortSignal, onChunk?: () => 
 async function readOllamaStream(
   res: Response, delta: (chunk: string) => void, signal: AbortSignal,
   sample?: (value: unknown) => void, onChunk?: () => void,
-  options?: { thinking?: (chunk: string) => void, thinkTagMode?: ThinkTagMode },
+  options?: {
+    thinking?: (chunk: string) => void
+    thinkTagMode?: ThinkTagMode
+    onUsage?: (counts: { input: number | null, output: number | null }) => void
+  },
 ): Promise<z.infer<typeof response>> {
   let content = ''
   let contentBytes = 0
@@ -209,17 +213,35 @@ async function readOllamaStream(
   let frameAnswer = ''
   let frameThought = ''
   const tool_calls: NonNullable<z.infer<typeof message>['tool_calls']> = []
-  const emitThinking = (chunk: string) => {
-    reasoningBytes += utf8Delta(reasoning, chunk)
-    if (reasoningBytes > modelReasoningLimit) throw new Error('Model reasoning too large.')
+  let deferredError: Error | undefined
+  let terminalCounts: { input: number | null, output: number | null } | undefined
+  let usageReported = false
+  const reportFailureUsage = () => {
+    if (usageReported || signal.aborted || !terminalCounts) return
+    usageReported = true
+    options?.onUsage?.(terminalCounts)
+  }
+  const emitThinking = (chunk: string): boolean => {
+    const nextBytes = reasoningBytes + utf8Delta(reasoning, chunk)
+    if (nextBytes > modelReasoningLimit) {
+      deferredError ??= new Error('Model reasoning too large.')
+      return false
+    }
+    reasoningBytes = nextBytes
     reasoning += chunk
     options?.thinking?.(chunk)
     signal.throwIfAborted()
+    return true
   }
-  const acceptAnswer = (chunk: string) => {
-    contentBytes += utf8Delta(content, chunk)
-    if (contentBytes > modelTextLimit) throw new Error('Model answer too large.')
+  const acceptAnswer = (chunk: string): boolean => {
+    const nextBytes = contentBytes + utf8Delta(content, chunk)
+    if (nextBytes > modelTextLimit) {
+      deferredError ??= new Error('Model answer too large.')
+      return false
+    }
+    contentBytes = nextBytes
     content += chunk
+    return true
   }
   const emitAnswer = (chunk: string) => {
     delta(chunk)
@@ -231,59 +253,100 @@ async function readOllamaStream(
     onThinking(chunk) { frameThought += chunk },
     onAnswer(chunk) { frameAnswer += chunk },
   })
-  for await (const line of streamLines(res, signal, onChunk)) {
-    signal.throwIfAborted()
-    if (!line.trim()) continue
-    const parsed = frame.safeParse(parseModelJson(line))
-    if (!parsed.success || (!parsed.data.message && !parsed.data.done)) throw new Error('Invalid Ollama stream frame.')
-    const { message, done, done_reason, prompt_eval_count, eval_count } = parsed.data
-    if (done_reason === 'length') throw new Error('Ollama response was incomplete.')
-    if (message) {
-      if (message.tool_calls) tool_calls.push(...message.tool_calls)
-      if (tool_calls.length > 1) throw new Error('Expected at most one Ollama tool call.')
-      if (message.thinking) {
-        sawNativeThinking = true
-        emitThinking(message.thinking)
+  let succeeded = false
+  try {
+    for await (const line of streamLines(res, signal, onChunk)) {
+      signal.throwIfAborted()
+      if (!line.trim()) continue
+      const rawLine = parseModelJson(line)
+      // Extract terminal usage counts independently of frame/decision schema validation.
+      const rawCounts = counts.safeParse(rawLine).data
+      if (rawCounts && (rawCounts.prompt_eval_count !== undefined || rawCounts.eval_count !== undefined)) {
+        terminalCounts = {
+          input: rawCounts.prompt_eval_count ?? terminalCounts?.input ?? null,
+          output: rawCounts.eval_count ?? terminalCounts?.output ?? null,
+        }
       }
-    }
-    frameAnswer = ''
-    frameThought = ''
-    const rawText = message?.content
-    if (rawText) splitter.push(rawText)
-    if (done) {
-      const { unclosed } = splitter.finish()
-      if (frameThought) emitThinking(frameThought)
-      if (unclosed) throw new Error('Model reasoning block was not closed.')
-    } else if (frameThought) {
-      emitThinking(frameThought)
-    }
-    if (frameAnswer) acceptAnswer(frameAnswer)
-    if (sample) {
-      let sampledMessage: Record<string, unknown> | undefined
+      const rawDone = rawLine !== null && typeof rawLine === 'object' && (rawLine as { done?: unknown }).done === true
+      if (deferredError) {
+        if (rawDone) break
+        continue
+      }
+      const parsed = frame.safeParse(rawLine)
+      if (!parsed.success || (!parsed.data.message && !parsed.data.done)) {
+        deferredError = new Error('Invalid Ollama stream frame.')
+        if (rawDone) break
+        continue
+      }
+      const { message, done, done_reason, prompt_eval_count, eval_count } = parsed.data
+      if (done_reason === 'length') {
+        deferredError = new Error('Ollama response was incomplete.')
+        break
+      }
       if (message) {
-        const { thinking: _t, content: _c, ...restMessage } = message
-        const includeContent = frameAnswer.length > 0 || rawText === ''
-        const nextMsg = includeContent ? { ...restMessage, content: frameAnswer } : restMessage
-        if (Object.keys(nextMsg).length > 0 || done) sampledMessage = nextMsg
-      } else if (frameAnswer) {
-        sampledMessage = { content: frameAnswer }
+        if (message.tool_calls) tool_calls.push(...message.tool_calls)
+        if (tool_calls.length > 1) {
+          deferredError = new Error('Expected at most one Ollama tool call.')
+          if (done) break
+          continue
+        }
+        if (message.thinking) {
+          sawNativeThinking = true
+          if (!emitThinking(message.thinking)) {
+            if (done) break
+            continue
+          }
+        }
       }
-      const visible = Boolean(sampledMessage) || done || prompt_eval_count !== undefined || eval_count !== undefined
-      if (visible) {
-        const { message: _m, ...restFrame } = parsed.data
-        sample(sampledMessage ? { ...restFrame, message: sampledMessage } : restFrame)
+      frameAnswer = ''
+      frameThought = ''
+      const rawText = message?.content
+      if (rawText) splitter.push(rawText)
+      if (done) {
+        const { unclosed } = splitter.finish()
+        if (frameThought && !emitThinking(frameThought)) break
+        if (unclosed) {
+          deferredError = new Error('Model reasoning block was not closed.')
+          break
+        }
+      } else if (frameThought && !emitThinking(frameThought)) {
+        continue
+      }
+      if (frameAnswer && !acceptAnswer(frameAnswer)) {
+        if (done) break
+        continue
+      }
+      if (sample) {
+        let sampledMessage: Record<string, unknown> | undefined
+        if (message) {
+          const { thinking: _t, content: _c, ...restMessage } = message
+          const includeContent = frameAnswer.length > 0 || rawText === ''
+          const nextMsg = includeContent ? { ...restMessage, content: frameAnswer } : restMessage
+          if (Object.keys(nextMsg).length > 0 || done) sampledMessage = nextMsg
+        } else if (frameAnswer) {
+          sampledMessage = { content: frameAnswer }
+        }
+        const visible = Boolean(sampledMessage) || done || prompt_eval_count !== undefined || eval_count !== undefined
+        if (visible) {
+          const { message: _m, ...restFrame } = parsed.data
+          sample(sampledMessage ? { ...restFrame, message: sampledMessage } : restFrame)
+        }
+      }
+      if (frameAnswer) emitAnswer(frameAnswer)
+      if (done) {
+        succeeded = true
+        return {
+          message: { content, ...(reasoning ? { thinking: reasoning } : {}), tool_calls },
+          prompt_eval_count: terminalCounts?.input ?? undefined,
+          eval_count: terminalCounts?.output ?? undefined,
+        }
       }
     }
-    if (frameAnswer) emitAnswer(frameAnswer)
-    if (done) {
-      return {
-        message: { content, ...(reasoning ? { thinking: reasoning } : {}), tool_calls },
-        prompt_eval_count,
-        eval_count,
-      }
-    }
+    signal.throwIfAborted()
+    throw deferredError ?? new Error('Ollama stream ended before completion.')
+  } finally {
+    if (!succeeded) reportFailureUsage()
   }
-  throw new Error('Ollama stream ended before completion.')
 }
 
 export function ollama(
@@ -292,7 +355,7 @@ export function ollama(
   endpoint = 'http://127.0.0.1:11434/api/chat',
   hooks: ContextHooks & {
     plain?: boolean, delta?: (chunk: string) => void, thinking?: (chunk: string) => void,
-    wire?: ModelWireHook, timeouts?: ModelTimeouts,
+    wire?: ModelWireHook, timeouts?: ModelTimeouts, onRequest?: () => void | Promise<void>,
     think?: boolean, interleavedThinking?: boolean, thinkTagMode?: ThinkTagMode,
   } = {},
 ): Decide {
@@ -303,6 +366,7 @@ export function ollama(
     const messages = compiled?.messages ?? [{ role: 'user', content: context.task }]
     const options = compiled && { ...(model === 'qwen3:4b-instruct' ? {temperature:0.1} : {}), num_ctx:compiled.report.window,num_predict:compiled.report.outputReserve }
     signal?.throwIfAborted()
+    await hooks.onRequest?.()
     const targetUrl = endpoint.endsWith('/api/chat') ? endpoint : new URL('/api/chat', endpoint).href
     return requestModel(request, targetUrl, {
       method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' },
@@ -316,12 +380,25 @@ export function ollama(
       if (!res.ok) throw new Error('Ollama HTTP ' + res.status)
       const ndjson = delta && res.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json'
       if (sample) sample.format = ndjson ? 'ndjson' : 'json'
-      const parsed = ndjson
-        ? await readOllamaStream(res, delta, activeSignal, sample?.frame, onChunk, { thinking, thinkTagMode })
-        : response.safeParse(await readModelJson(res, activeSignal, onChunk)).data
+      const raw = ndjson
+        ? await readOllamaStream(res, delta, activeSignal, sample?.frame, onChunk, { thinking, thinkTagMode, onUsage: usage })
+        : await readModelJson(res, activeSignal, onChunk)
       activeSignal.throwIfAborted()
+      if (!ndjson) {
+        const rawCounts = counts.safeParse(raw).data
+        if (rawCounts && (rawCounts.prompt_eval_count !== undefined || rawCounts.eval_count !== undefined)) {
+          usage?.({ input: rawCounts.prompt_eval_count ?? null, output: rawCounts.eval_count ?? null })
+        }
+      }
+      const parsed = ndjson ? (raw as z.infer<typeof response>) : response.safeParse(raw).data
       if (!parsed) throw new Error('Expected text or one structured Ollama tool call.')
       const { message: { content: rawContent = '', thinking: nativeThinking = '', tool_calls }, prompt_eval_count, eval_count } = parsed
+      if (ndjson && (prompt_eval_count !== undefined || eval_count !== undefined)) {
+        usage?.({ input: prompt_eval_count ?? null, output: eval_count ?? null })
+      }
+      if (!ndjson && (parsed.done === false || parsed.done_reason === 'length')) {
+        throw new Error('Ollama response was incomplete.')
+      }
       let content = rawContent
       let reasoningText = nativeThinking
       if (!ndjson) {
@@ -347,9 +424,6 @@ export function ollama(
           const sampledMessage = origContent === undefined ? restMessage : { ...restMessage, content }
           sample.frame({ ...parsed, message: sampledMessage })
         }
-      }
-      if (prompt_eval_count !== undefined || eval_count !== undefined) {
-        usage?.({ input: prompt_eval_count ?? null, output: eval_count ?? null })
       }
       const reasoning = buildReasoningBlock(reasoningText, 'ollama', model)
       const tool = tool_calls?.[0]?.function

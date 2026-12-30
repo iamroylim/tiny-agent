@@ -2,8 +2,8 @@ import { debugSources, debugView, debugCommand } from '../observability/debug.ts
 import { inspectRun, inspectGuidance } from '../observability/inspection.ts'
 import { flowView } from '../observability/flow.ts'
 import { modelFetch, ollamaEndpoint } from '../llm/gateway.ts'
-import { projectDownload, projectFilesSchema } from '../domains/project/files.ts'
-import { shellAvailable } from '../sandbox/index.ts'
+import { projectDownload, projectFilesSchema, unifiedDiff } from '../domains/project/files.ts'
+import { projectShellAvailable, shellAvailable } from '../sandbox/index.ts'
 import { previewBudget } from '../observability/context-lab.ts'
 import { ContextOverflow } from '../core/context.ts'
 import { allToolNames } from '../core/tools.ts'
@@ -153,7 +153,7 @@ export function control(services: Services, model: string) {
         return json(200, { model, agentReady, personal:true, redis: bus.ready, database: services.backend ?? 'lab' })
       }
       if (get && path === '/runtime') {
-        return json(200, { ...await readSettings(db), defaults, bounds, model, tools:allToolNames, shell:shellAvailable() })
+        return json(200, { ...await readSettings(db), defaults, bounds, model, tools:allToolNames, shell:shellAvailable(), projectShell:projectShellAvailable() })
       }
       if (post && path === '/runtime/preview') return json(200,previewBudget(await body(req)))
       if (post && path === '/runtime') return json(200, await saveSettings(db, await body(req)))
@@ -182,7 +182,7 @@ export function control(services: Services, model: string) {
       }
       if (get && path === '/runs') {
         const { rows } = await db.query(`SELECT id,LEFT(task,2000) AS task,status,epoch,steps,created_at,session_id,model,
-          COALESCE(context->>'mode','exercise') AS mode FROM tiny_runs ORDER BY created_at DESC LIMIT 100`)
+          COALESCE(context->>'mode','exercise') AS mode,verification,published FROM tiny_runs ORDER BY created_at DESC LIMIT 100`)
         return json(200, rows)
       }
       if (post && path === '/runs') {
@@ -240,7 +240,7 @@ export function control(services: Services, model: string) {
         if (!payload) return json(404,{error:'此步没有可查看的上下文'})
         return json(200,{...payload,report:row.context_report,input:row.input_tokens,output:row.output_tokens,cached:row.cached_tokens,reasoning:row.reasoning_tokens})
       }
-      const match = path.match(/^\/runs\/([^/]+)(?:\/(approve|cancel|events|pause|resume|step|undo|files|download|flow))?$/)
+      const match = path.match(/^\/runs\/([^/]+)(?:\/(approve|cancel|events|pause|resume|step|undo|files|download|diff|flow))?$/)
       if (!match) return json(404, { error: '未知接口' })
       const id = z.uuid().parse(match[1])
       if (post && (match[2] === 'pause' || match[2] === 'resume' || match[2] === 'step' || match[2] === 'undo')) {
@@ -282,14 +282,18 @@ export function control(services: Services, model: string) {
         return follow(services, res, {id,status:job.status,epoch:job.epoch,steps:job.steps}, cursor)
       }
       const mode = job.context.mode ?? 'exercise'
-      if (match[2] === 'files' || match[2] === 'download') {
+      if (match[2] === 'files' || match[2] === 'download' || match[2] === 'diff') {
         if (mode !== 'agent') return json(404,{error:'此任务没有项目工作区'})
         const head = new URL(req.url!,'http://localhost').searchParams.has('head') && job.session_id
-        const files = head ? await baseFiles(objects,(await sessionView(db,head,false)).base)
+        const currentFiles = head ? await baseFiles(objects,(await sessionView(db,head,false)).base)
           : job.snapshot ? projectFilesSchema.parse((await readSnapshot(objects,job.snapshot)).files)
           : await baseFiles(objects,job.context.base)
-        if (match[2] === 'files') return json(200,files)
-        const archive = projectDownload(files)
+        if (match[2] === 'files') return json(200,currentFiles)
+        if (match[2] === 'diff') {
+          const initial = await baseFiles(objects,job.context.base)
+          return json(200,{diff:unifiedDiff(initial,currentFiles)})
+        }
+        const archive = projectDownload(currentFiles)
         res.writeHead(200,{'content-type':'application/gzip','cache-control':'no-store',
           'content-disposition':'attachment; filename="tiny-'+id.slice(0,8)+'.tar.gz"'})
         return res.end(archive)
@@ -309,9 +313,13 @@ export function control(services: Services, model: string) {
       const runtime = effectiveSettings(job.context)
       const booking = mode === 'personal' && (await db.query(
         'SELECT id,title,starts_at AS start,ends_at AS "end" FROM tiny_personal_calendar WHERE run_id=$1',[id])).rows[0]
-      const { status, epoch, task: prompt, steps, answer, approval } = job
+      const { status, epoch, task: prompt, steps, answer, approval, verification, published } = job
       const reasoning = snapshot?.run.end?.reasoning
-      json(200, { id, mode, personal:job.context.personal, booking:booking || undefined, task: prompt, model: job.model, status, epoch, steps, answer, ...(reasoning ? { reasoning } : {}), source, approval, events, usage,
+      const finalVerification = verification ?? snapshot?.run.verification ?? null
+      const budget = snapshot?.run.budget ?? null
+      json(200, { id, mode, personal:job.context.personal, booking:booking || undefined, task: prompt, model: job.model, status, epoch, steps, answer,
+        verification: finalVerification, published: Boolean(published), budget,
+        ...(reasoning ? { reasoning } : {}), source, approval, events, usage,
         session, runtime, turns, pending, attempts, debug:job.context.debug, singleStep:job.single_step,
         sourceUnavailable:source===null, permission:runtime.permission })
     } catch (error) {

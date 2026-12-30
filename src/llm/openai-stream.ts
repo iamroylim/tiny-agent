@@ -75,7 +75,11 @@ type Tool = { id: string, type?: 'function', function: { name: string, arguments
 export async function readOpenAIStream(
   res: Response, delta: (chunk: string) => void, signal: AbortSignal,
   sample?: (value: unknown) => void, onChunk?: () => void,
-  options?: { thinking?: (chunk: string) => void, thinkTagMode?: ThinkTagMode },
+  options?: {
+    thinking?: (chunk: string) => void
+    thinkTagMode?: ThinkTagMode
+    onUsage?: (usage: z.infer<typeof openAIUsage>) => void
+  },
 ) {
   let content = ''
   let contentBytes = 0
@@ -84,20 +88,54 @@ export async function readOpenAIStream(
   let sawNativeReasoning = false
   let finishReason: string | undefined
   let tool: Tool | undefined
-  let usage: unknown
+  let usage: z.infer<typeof openAIUsage>
+  let usageReported = false
+  let deferredError: Error | undefined
   let frameAnswer = ''
   let frameThought = ''
-  const emitThinking = (chunk: string) => {
-    reasoningBytes += utf8Delta(reasoning, chunk)
-    if (reasoningBytes > modelReasoningLimit) throw new Error('Model reasoning too large.')
+  const hasUsageCounts = (u: z.infer<typeof openAIUsage>) => Boolean(
+    u && (u.prompt_tokens !== undefined || u.completion_tokens !== undefined || u.total_tokens !== undefined
+      || extractCachedTokens(u) !== undefined || extractReasoningTokens(u) !== undefined),
+  )
+  const captureUsage = (candidate: unknown) => {
+    const parsedUsage = openAIUsage.parse(candidate)
+    if (!hasUsageCounts(parsedUsage)) return
+    const mergedCached = extractCachedTokens(parsedUsage) ?? extractCachedTokens(usage)
+    const mergedReasoning = extractReasoningTokens(parsedUsage) ?? extractReasoningTokens(usage)
+    usage = {
+      prompt_tokens: parsedUsage?.prompt_tokens ?? usage?.prompt_tokens,
+      completion_tokens: parsedUsage?.completion_tokens ?? usage?.completion_tokens,
+      total_tokens: parsedUsage?.total_tokens ?? usage?.total_tokens,
+      ...(mergedCached !== undefined ? { prompt_tokens_details: { cached_tokens: mergedCached } } : {}),
+      ...(mergedReasoning !== undefined ? { completion_tokens_details: { reasoning_tokens: mergedReasoning } } : {}),
+    }
+  }
+  const reportFailureUsage = () => {
+    if (usageReported || signal.aborted || !hasUsageCounts(usage)) return
+    usageReported = true
+    options?.onUsage?.(usage)
+  }
+  const emitThinking = (chunk: string): boolean => {
+    const nextBytes = reasoningBytes + utf8Delta(reasoning, chunk)
+    if (nextBytes > modelReasoningLimit) {
+      deferredError ??= new Error('Model reasoning too large.')
+      return false
+    }
+    reasoningBytes = nextBytes
     reasoning += chunk
     options?.thinking?.(chunk)
     signal.throwIfAborted()
+    return true
   }
-  const acceptAnswer = (chunk: string) => {
-    contentBytes += utf8Delta(content, chunk)
-    if (contentBytes > modelTextLimit) throw new Error('Model answer too large.')
+  const acceptAnswer = (chunk: string): boolean => {
+    const nextBytes = contentBytes + utf8Delta(content, chunk)
+    if (nextBytes > modelTextLimit) {
+      deferredError ??= new Error('Model answer too large.')
+      return false
+    }
+    contentBytes = nextBytes
     content += chunk
+    return true
   }
   const emitAnswer = (chunk: string) => {
     delta(chunk)
@@ -109,90 +147,121 @@ export async function readOpenAIStream(
     onThinking(chunk) { frameThought += chunk },
     onAnswer(chunk) { frameAnswer += chunk },
   })
-  for await (const event of events(res, signal, onChunk)) {
-    signal.throwIfAborted()
-    if (event.type === 'error') throw new Error('OpenAI-compatible stream error.')
-    if (event.data.trim() === '[DONE]') {
+  let succeeded = false
+  try {
+    for await (const event of events(res, signal, onChunk)) {
+      signal.throwIfAborted()
+      if (event.type !== 'error' && event.data.trim() === '[DONE]') {
+        if (deferredError) throw deferredError
+        if (finishReason === 'length' || finishReason === 'content_filter') {
+          throw new Error('OpenAI-compatible response was incomplete.')
+        }
+        frameAnswer = ''
+        frameThought = ''
+        const { unclosed } = splitter.finish()
+        if (frameThought && !emitThinking(frameThought)) throw deferredError!
+        if (unclosed) throw new Error('Model reasoning block was not closed.')
+        if (frameAnswer) {
+          if (!acceptAnswer(frameAnswer)) throw deferredError!
+          sample?.({ choices: [{ index: 0, delta: { content: frameAnswer }, finish_reason: null }] })
+          emitAnswer(frameAnswer)
+        }
+        sample?.('[DONE]')
+        succeeded = true
+        return {
+          choices: [{
+            finish_reason: finishReason,
+            message: {
+              content,
+              ...(reasoning ? { reasoning_content: reasoning } : {}),
+              tool_calls: tool ? [tool] : [],
+            },
+          }],
+          usage,
+        }
+      }
+
+      const rawEvent = parseModelJson(event.data)
+      // Extract valid usage before error/schema checks and retain the last valid counts.
+      if (rawEvent && typeof rawEvent === 'object' && 'usage' in rawEvent && rawEvent.usage != null) {
+        captureUsage(rawEvent.usage)
+      }
+      if (event.type === 'error') {
+        deferredError ??= new Error('OpenAI-compatible stream error.')
+        continue
+      }
+      if (deferredError) continue
+
+      const parsed = frame.safeParse(rawEvent)
+      if (!parsed.success) {
+        deferredError = new Error('Invalid OpenAI-compatible stream frame.')
+        continue
+      }
+      const choice = parsed.data.choices[0]
+      if (!choice) {
+        if (sample) {
+          const counts = openAIUsage.parse(parsed.data.usage)
+          if (counts) sample({ choices: [], usage: counts })
+        }
+        continue
+      }
+      if (finishReason !== undefined || (!choice.delta && choice.finish_reason == null)) {
+        deferredError = new Error('Invalid OpenAI-compatible stream frame.')
+        continue
+      }
+      finishReason = choice.finish_reason ?? undefined
+      if (finishReason === 'error') {
+        deferredError ??= new Error('OpenAI-compatible stream error.')
+        continue
+      }
+      if (finishReason === 'length' || finishReason === 'content_filter') {
+        // Continue reading only trailing usage/done frames so billed tokens on truncated streams are still captured.
+        deferredError ??= new Error('OpenAI-compatible response was incomplete.')
+        continue
+      }
+
+      const fragment = choice.delta?.tool_calls?.[0]
+      if (fragment) {
+        tool ??= { id: '', function: { name: '', arguments: '' } }
+        tool.type ??= fragment.type
+        tool.id += fragment.id ?? ''
+        tool.function.name += fragment.function?.name ?? ''
+        tool.function.arguments += fragment.function?.arguments ?? ''
+        if (tool.id.length > 256 || tool.function.name.length > 64 || tool.function.arguments.length > argumentLimit) {
+          // Stop accumulating tool bytes and drain bounded trailing frames for final usage before rejecting.
+          deferredError = new Error('OpenAI-compatible tool call too large.')
+          continue
+        }
+      }
+      const nativeThought = choice.delta?.reasoning_content || choice.delta?.reasoning || ''
+      if (nativeThought) {
+        sawNativeReasoning = true
+        if (!emitThinking(nativeThought)) continue
+      }
       frameAnswer = ''
       frameThought = ''
-      const { unclosed } = splitter.finish()
-      if (frameThought) emitThinking(frameThought)
-      if (unclosed) throw new Error('Model reasoning block was not closed.')
-      if (frameAnswer) {
-        acceptAnswer(frameAnswer)
-        sample?.({ choices: [{ index: 0, delta: { content: frameAnswer }, finish_reason: null }] })
-        emitAnswer(frameAnswer)
-      }
-      sample?.('[DONE]')
-      return {
-        choices: [{
-          finish_reason: finishReason,
-          message: {
-            content,
-            ...(reasoning ? { reasoning_content: reasoning } : {}),
-            tool_calls: tool ? [tool] : [],
-          },
-        }],
-        usage,
-      }
-    }
-
-    const parsed = frame.safeParse(parseModelJson(event.data))
-    if (!parsed.success) throw new Error('Invalid OpenAI-compatible stream frame.')
-    if (parsed.data.usage != null) usage = parsed.data.usage
-    const choice = parsed.data.choices[0]
-    if (!choice) {
+      const text = choice.delta?.content
+      if (text) splitter.push(text)
+      if (frameThought && !emitThinking(frameThought)) continue
+      if (frameAnswer && !acceptAnswer(frameAnswer)) continue
       if (sample) {
         const counts = openAIUsage.parse(parsed.data.usage)
-        if (counts) sample({ choices: [], usage: counts })
+        const hasContent = frameAnswer.length > 0 || text === ''
+        const visible = hasContent || Boolean(choice.delta?.tool_calls?.length) || choice.finish_reason != null
+        if (visible || counts) {
+          const allowlisted = parsed.data.choices.map(c => {
+            if (!c.delta) return c
+            const { reasoning_content: _rc, reasoning: _r, content: _c, ...restDelta } = c.delta
+            return { ...c, delta: hasContent ? { ...restDelta, content: frameAnswer } : restDelta }
+          })
+          sample({ choices: allowlisted, ...(counts && { usage: counts }) })
+        }
       }
-      continue
+      if (frameAnswer) emitAnswer(frameAnswer)
     }
-    if (finishReason !== undefined || (!choice.delta && choice.finish_reason == null)) {
-      throw new Error('Invalid OpenAI-compatible stream frame.')
-    }
-    finishReason = choice.finish_reason ?? undefined
-    if (finishReason === 'error') throw new Error('OpenAI-compatible stream error.')
-    if (finishReason === 'length' || finishReason === 'content_filter') {
-      throw new Error('OpenAI-compatible response was incomplete.')
-    }
-
-    const fragment = choice.delta?.tool_calls?.[0]
-    if (fragment) {
-      tool ??= { id: '', function: { name: '', arguments: '' } }
-      tool.type ??= fragment.type
-      tool.id += fragment.id ?? ''
-      tool.function.name += fragment.function?.name ?? ''
-      tool.function.arguments += fragment.function?.arguments ?? ''
-      if (tool.id.length > 256 || tool.function.name.length > 64 || tool.function.arguments.length > argumentLimit) {
-        throw new Error('OpenAI-compatible tool call too large.')
-      }
-    }
-    const nativeThought = choice.delta?.reasoning_content || choice.delta?.reasoning || ''
-    if (nativeThought) {
-      sawNativeReasoning = true
-      emitThinking(nativeThought)
-    }
-    frameAnswer = ''
-    frameThought = ''
-    const text = choice.delta?.content
-    if (text) splitter.push(text)
-    if (frameThought) emitThinking(frameThought)
-    if (frameAnswer) acceptAnswer(frameAnswer)
-    if (sample) {
-      const counts = openAIUsage.parse(parsed.data.usage)
-      const hasContent = frameAnswer.length > 0 || text === ''
-      const visible = hasContent || Boolean(choice.delta?.tool_calls?.length) || choice.finish_reason != null
-      if (visible || counts) {
-        const allowlisted = parsed.data.choices.map(c => {
-          if (!c.delta) return c
-          const { reasoning_content: _rc, reasoning: _r, content: _c, ...restDelta } = c.delta
-          return { ...c, delta: hasContent ? { ...restDelta, content: frameAnswer } : restDelta }
-        })
-        sample({ choices: allowlisted, ...(counts && { usage: counts }) })
-      }
-    }
-    if (frameAnswer) emitAnswer(frameAnswer)
+    signal.throwIfAborted()
+    throw deferredError ?? new Error('OpenAI-compatible stream ended before completion.')
+  } finally {
+    if (!succeeded) reportFailureUsage()
   }
-  throw new Error('OpenAI-compatible stream ended before completion.')
 }

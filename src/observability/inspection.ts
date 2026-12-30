@@ -12,7 +12,7 @@ import type { Services } from '../worker/runner.ts'
 // sandbox: view=files (default)|attempts|tools. path selects a workspace file, fileOffset pages its text.
 // Empty lists use rows: []; nextOffset is null on the last page. Invalid queries and unknown Runs return null.
 export const pgTables = [
-  'tiny_runs', 'tiny_sessions', 'tiny_events', 'tiny_dispatches', 'tiny_attempts',
+  'tiny_runs', 'tiny_sessions', 'tiny_events', 'tiny_dispatches', 'tiny_attempts', 'tiny_child_runs',
   'tiny_spans', 'tiny_objects', 'tiny_scores', 'tiny_project_prompts', 'tiny_knowledge_docs', 'tiny_memory_evidence', 'tiny_debug_frames', 'tiny_debug_controls',
 ] as const
 
@@ -55,6 +55,7 @@ const tables: Record<typeof pgTables[number], string> = {
   tiny_debug_controls: 'SELECT * FROM tiny_debug_controls WHERE run_id=$1',
   tiny_dispatches: 'SELECT * FROM tiny_dispatches WHERE run_id=$1 ORDER BY step DESC',
   tiny_attempts: attempts,
+  tiny_child_runs: 'SELECT * FROM tiny_child_runs WHERE run_id=$1 ORDER BY call_id, child_id',
   tiny_spans: 'SELECT * FROM tiny_spans WHERE trace_id=$1 ORDER BY started_at,id',
   tiny_objects: 'SELECT * FROM tiny_objects WHERE run_id=$1 ORDER BY created_at DESC,key',
   tiny_scores: 'SELECT * FROM tiny_scores WHERE trace_id=$1 ORDER BY name',

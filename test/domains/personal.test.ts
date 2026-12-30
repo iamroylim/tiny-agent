@@ -229,3 +229,37 @@ test('模型直接提议 book 也要查冲突和审批，获批后无需模型�
   assert.match(conflict.answer,/冲突/)
   assert.equal(conflict.booking,undefined)
 })
+
+test('模型零工具直接编造已写入日历时，必须拦截并标记未验证、不发布虚假回复', async () => {
+  const before = (await api('/personal')).calendar.length
+  const sess = session()
+  const { id } = await api('/runs', {
+    mode: 'personal', task: '帮我添加明天上午十点开会', personal: { kind: 'chat' }, session: sess,
+  }, 201)
+  // Covers English confirmation followed by a follow-up question and Chinese "我把...添加到日历了。".
+  replies.push(
+    { content: "You're booked for tomorrow. Would you like a reminder?" },
+    { content: '我把会议添加到日历了。' },
+  )
+  const result = await run(id)
+  assert.equal(result.booking, undefined)
+  assert.equal(result.verification.status, 'failed')
+  assert.equal(result.published, false)
+  assert.equal(result.session.head, null)
+  assert.match(result.answer, /未检测到已批准的日历写入回执/)
+  assert.doesNotMatch(result.answer, /已写入本地日历|添加到日历了|You're booked/)
+  assert.equal((await api('/personal')).calendar.length, before)
+
+  // Legitimate Chinese clarification questions must pass through without triggering receipt repair/rejection.
+  for (const clarification of ['你想把会议安排在几点？', '要我把这次会议添加到日历吗？']) {
+    const qSess = session()
+    const { id: qId } = await api('/runs', {
+      mode: 'personal', task: '帮我安排会议', personal: { kind: 'chat' }, session: qSess,
+    }, 201)
+    replies.push({ content: clarification })
+    const qRes = await run(qId)
+    assert.equal(qRes.answer, clarification)
+    assert.equal(qRes.verification.status, 'not_required')
+    assert.equal(qRes.published, true)
+  }
+})

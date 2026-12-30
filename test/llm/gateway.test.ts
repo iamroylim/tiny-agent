@@ -129,6 +129,15 @@ test('plain model names keep the configured Ollama JSON request and native usage
   })
   assert.deepEqual(await decide(context), { answer: 'Done.' })
   assert.deepEqual(usage, [{ input: 3, output: 1 }])
+
+  // Non-streaming Ollama must reject length-truncated or unfinished responses.
+  for (const payload of [
+    { message: { content: '1' }, done: true, done_reason: 'length' },
+    { message: { content: 'partial' }, done: false },
+  ]) {
+    const truncated = gateway('llama:small', ignoreUsage, async () => Response.json(payload))
+    await assert.rejects(truncated(context), /incomplete/)
+  }
 })
 
 test('Ollama streams split UTF-8 text before completing with a tool call and usage', async t => {
@@ -531,11 +540,13 @@ test('routing · RouteBreaker respects Retry-After, fails fast while cooling, an
   assert.deepEqual(fbHit, ['a', 'c'])
   assert.equal(fbBreaker.cooldownRemaining('b'), 10_000)
 
-  // 7. When every candidate enters cooldown during record(), report the soonest pool retry time.
+  // 7. When every candidate enters cooldown during record(), report the soonest pool retry time and consume 0 request slots.
   const allCoolBreaker = new RouteBreaker({ threshold: 1, cooldownMs: 30_000, now: () => clock, random: () => 0.5 })
   const twoRoute = ['a', 'b'].map(model => ({ model, tools: true }))
+  let chargedRequests = 0
   const allCoolDecide = gateway('route:local', {
     ...ignoreUsage, route: twoRoute, breaker: allCoolBreaker,
+    onRequest() { chargedRequests++ },
     async record(attempts) {
       const current = attempts.at(-1)
       if (current?.outcome === 'started') {
@@ -545,4 +556,133 @@ test('routing · RouteBreaker respects Retry-After, fails fast while cooling, an
   }, async () => assert.fail('no HTTP request should be sent when all candidates cool during record'))
   await assert.rejects(allCoolDecide(context), (err: unknown) =>
     err instanceof RouteCoolingError && err.retryAfterMs === 5_000)
+  assert.equal(chargedRequests, 0)
+})
+
+test('truncated responses still report valid provider token usage before failing', async t => {
+  env(t, 'OPENAI_BASE_URL')
+  env(t, 'OLLAMA_BASE_URL')
+  const recorded: unknown[] = []
+  const openAiJson = gateway('openai:local', { usage: u => recorded.push(u) }, async () =>
+    Response.json({
+      choices: [{ message: { content: 'partial' }, finish_reason: 'length' }],
+      usage: { prompt_tokens: 100, completion_tokens: 60 },
+    }))
+  await assert.rejects(openAiJson(context), /incomplete/)
+
+  const openAiSse = gateway('openai:local', {
+    usage: u => recorded.push(u),
+    delta() {},
+  }, async () => new Response(
+    'data: {"choices":[{"index":0,"delta":{"content":"part"},"finish_reason":"length"}]}\n\n' +
+    'data: {"choices":[],"usage":{"prompt_tokens":80,"completion_tokens":40}}\n\n' +
+    'data: [DONE]\n\n',
+    { headers: { 'Content-Type': 'text/event-stream' } },
+  ))
+  await assert.rejects(openAiSse(context), /incomplete/)
+
+  const ollamaJson = gateway('llama:small', { usage: u => recorded.push(u) }, async () =>
+    Response.json({ message: { content: '1' }, done: true, done_reason: 'length', prompt_eval_count: 50, eval_count: 10 }))
+  await assert.rejects(ollamaJson(context), /incomplete/)
+
+  const ollamaStream = gateway('llama:small', {
+    usage: u => recorded.push(u),
+    delta() {},
+  }, async () => new Response(
+    '{"done":false,"message":{"content":"1"}}\n{"done":true,"done_reason":"length","prompt_eval_count":30,"eval_count":5}\n',
+  ))
+  await assert.rejects(ollamaStream(context), /incomplete/)
+
+  // Oversized truncated tool call (>16384 arg chars) in JSON & SSE and malformed Ollama NDJSON still bill valid usage.
+  const oversizedTool = gateway('openai:local', { usage: u => recorded.push(u) }, async () =>
+    Response.json({
+      choices: [{
+        finish_reason: 'length',
+        message: { tool_calls: [{ id: 'c1', type: 'function', function: { name: 'write_file', arguments: 'x'.repeat(16_500) } }] },
+      }],
+      usage: { prompt_tokens: 2000, completion_tokens: 2196 },
+    }))
+  await assert.rejects(oversizedTool(context), /one structured/)
+
+  const oversizedSse = gateway('openai:local', { usage: u => recorded.push(u), delta() {} }, async () => new Response(
+    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'write_file', arguments: 'x'.repeat(16_500) } }] } }] })}\n\n` +
+    `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1600, completion_tokens: 2200 } })}\n\ndata: [DONE]\n\n`,
+    { headers: { 'Content-Type': 'text/event-stream' } },
+  ))
+  await assert.rejects(oversizedSse(context), /too large/)
+
+  const malformedOllama = gateway('llama:small', { usage: u => recorded.push(u), delta() {} }, async () => new Response(
+    '{"done":false,"error":"bad"}\n{"done":true,"prompt_eval_count":420,"eval_count":88}\n',
+  ))
+  await assert.rejects(malformedOllama(context), /Invalid Ollama/)
+
+  const oversizedOllama = gateway('llama:small', { usage: u => recorded.push(u), delta() {} }, async () => new Response(
+    JSON.stringify({ done: false, message: { content: 'x'.repeat(262_144) } }) + '\n' +
+    JSON.stringify({ done: false, message: { content: 'overflow' } }) + '\n' +
+    JSON.stringify({ done: true, prompt_eval_count: 80, eval_count: 40 }) + '\n',
+  ))
+  await assert.rejects(oversizedOllama(context), /too large/)
+
+  // Ollama success stream merges split counts per field across frames instead of discarding earlier valid fields.
+  const mergedOllama = gateway('llama:small', { usage: u => recorded.push(u), delta() {} }, async () => new Response(
+    '{"done":false,"message":{"content":"ok"},"prompt_eval_count":80}\n' +
+    '{"done":true,"prompt_eval_count":"malformed","eval_count":40}\n',
+  ))
+  assert.deepEqual(await mergedOllama(context), { answer: 'ok' })
+
+  assert.deepEqual(recorded, [
+    { input: 100, output: 60 },
+    { input: 80, output: 40 },
+    { input: 50, output: 10 },
+    { input: 30, output: 5 },
+    { input: 2000, output: 2196 },
+    { input: 1600, output: 2200 },
+    { input: 420, output: 88 },
+    { input: 80, output: 40 },
+    { input: 80, output: 40 },
+  ])
+})
+
+test('routing · model summarization does not consume the primary decision fallback attempt', async t => {
+  env(t, 'OPENAI_BASE_URL')
+  const route = [
+    { model: 'openai:primary', tools: true, contextWindow: 8192, maxOutputTokens: 2048 },
+    { model: 'openai:backup', tools: true, contextWindow: 8192, maxOutputTokens: 2048 },
+  ]
+  const longHistory = Array.from({ length: 24 }, (_, i) => ({
+    id: 'h-' + i,
+    task: 'Turn ' + i + ' ' + 'details '.repeat(120),
+    answer: 'Answer ' + i + ' ' + 'evidence '.repeat(220),
+  }))
+  const hits: Array<{ model: string, summary: boolean }> = []
+  const recorded: RouteAttempt[][] = []
+  const decide = gateway('route:code', {
+    ...ignoreUsage,
+    route,
+    policy: {
+      window: 8192, outputReserve: 2048, safetyMargin: 512, triggerPercent: 90,
+      keepRecentTokens: 3072, summaryTokens: 768, tokenizer: 'o200k_base', summarizer: 'model',
+    },
+    record: async attempts => { recorded.push(structuredClone(attempts)) },
+  }, async (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as { model: string, tools?: unknown[] }
+    const summary = !body.tools
+    hits.push({ model: body.model, summary })
+    if (summary) return Response.json(answer('Concise handoff summary.'))
+    if (body.model === 'primary') return new Response(null, { status: 429 })
+    return Response.json(answer('Handled by backup.'))
+  })
+  assert.deepEqual(await decide({ ...context, history: longHistory }), { answer: 'Handled by backup.' })
+  assert.deepEqual(hits, [
+    { model: 'primary', summary: true },
+    { model: 'primary', summary: false },
+    { model: 'backup', summary: true },
+    { model: 'backup', summary: false },
+  ])
+  const finalAttempts = recorded.at(-1)!
+  assert.equal(finalAttempts.length, 2)
+  assert.equal(finalAttempts[0].http, 429)
+  assert.equal(finalAttempts[0].outcome, 'busy')
+  assert.equal(finalAttempts[1].model, 'openai:backup')
+  assert.equal(finalAttempts[1].outcome, 'ok')
 })

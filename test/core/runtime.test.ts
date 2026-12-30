@@ -165,3 +165,62 @@ test('L1 and L2 stop at their configured thresholds independently', async () => 
   assert.equal(result.reason,'stalled')
   assert.equal(stuck.turns.length,3)
 })
+
+test('L2 tracks write_file editDigest and distinct search_files queries while still catching cycles', async () => {
+  const writing = startRun('write four revisions', 'test')
+  const writeEnd = await runLoop(writing, async () => writing.steps === 5
+    ? { answer: 'written' }
+    : { name: 'write_file', args: { path: 'notes.md', content: 'rev ' + writing.steps } },
+  async call => ({
+    status: 'ok',
+    text: 'Updated notes.md.',
+    editDigest: 'digest-' + String(call.args.content),
+  }), journal)
+  assert.equal(writeEnd.reason, 'done')
+  assert.equal(writing.turns.length, 4)
+
+  const cycling = startRun('cycle write_file', 'test')
+  const cycleEnd = await runLoop(cycling, async () => ({
+    name: 'write_file', args: { path: 'notes.md', content: cycling.steps % 2 ? 'A' : 'B' },
+  }), async call => ({
+    status: 'ok',
+    text: 'Updated notes.md.',
+    editDigest: 'digest-' + String(call.args.content),
+  }), journal)
+  assert.equal(cycleEnd.reason, 'stalled')
+  assert.equal(cycling.turns.length, 5)
+
+  const searching = startRun('search four terms', 'test')
+  const searchEnd = await runLoop(searching, async () => searching.steps === 5
+    ? { answer: 'searched' }
+    : { name: 'search_files', args: { query: 'term-' + searching.steps } },
+  async () => ({ status: 'ok', text: 'No matches.' }), journal)
+  assert.equal(searchEnd.reason, 'done')
+  assert.equal(searching.turns.length, 4)
+
+  const searchLoop = startRun('toggle searches', 'test')
+  const searchLoopEnd = await runLoop(searchLoop, async () => ({
+    name: 'search_files', args: { query: searchLoop.steps % 2 ? 'alpha' : 'beta' },
+  }), async () => ({ status: 'ok', text: 'No matches.' }), journal)
+  assert.equal(searchLoopEnd.reason, 'stalled')
+  assert.equal(searchLoop.turns.length, 5)
+
+  // Repeated run_project_check calls with changing timing strings on an unchanged workspace must stall.
+  const checkLoop = startRun('repeat project check', 'test')
+  const checkLoopEnd = await runLoop(checkLoop, async () => ({
+    name: 'run_project_check', args: { kind: 'test' },
+  }), async () => ({
+    status: 'ok',
+    text: JSON.stringify({
+      kind: 'test',
+      passed: true,
+      exitCode: 0,
+      targets: ['test/math.test.ts'],
+      ms: 100 + checkLoop.steps * 17,
+      stdout: `✔ add (0.${checkLoop.steps}12ms)\nℹ tests 1\nℹ pass 1\nℹ duration_ms ${40 + checkLoop.steps}.5`,
+      stderr: '',
+    }),
+  }), journal, false, { maxSteps: 12, repeatLimit: 10, stallLimit: 3 })
+  assert.equal(checkLoopEnd.reason, 'stalled')
+  assert.equal(checkLoop.turns.length, 4)
+})

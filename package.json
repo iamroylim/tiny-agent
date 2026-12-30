@@ -18,6 +18,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test \"test/**/*.test.ts\"",
     "eval": "node --test \"eval/*.test.ts\"",
+    "eval:agent": "node scripts/agent-eval.ts",
     "check": "npm run typecheck && node --check web/scripts/runs.js && node --check web/scripts/studio.js && node --check web/scripts/personal.js && node --check web/scripts/guide.js && node --check web/scripts/workbench.js && node --check web/scripts/context-view.js && node --check web/scripts/debugger.js && node --check web/scripts/debug-data.js && node --check web/scripts/debug-scene.js && node --check web/scripts/flow.js && node --check web/scripts/data-view.js && node --check web/scripts/runtime.js && node --check web/scripts/trace.js && node --check web/scripts/inspect.js && node --check web/scripts/team.js && node --check web/scripts/memory.js && npm test && npm run eval",
     "lab": "node src/entrypoints/server.ts lab",
     "agent:check": "node scripts/agent-check.ts",
@@ -33,19 +34,19 @@
     "@electric-sql/pglite": "0.6.4",
     "@electric-sql/pglite-socket": "0.3.5",
     "@modelcontextprotocol/sdk": "1.32.3",
+    "@types/node": "24.19.5",
     "ali-oss": "6.23.0",
     "gpt-tokenizer": "4.1.2",
     "ioredis": "6.2.0",
     "pg": "8.23.1",
     "quickjs-emscripten": "0.32.0",
     "three": "0.180.0",
+    "typescript": "5.9.3",
     "yaml": "2.9.1",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/ali-oss": "6.23.5",
-    "@types/node": "24.19.5",
-    "@types/pg": "8.23.1",
-    "typescript": "5.9.3"
+    "@types/pg": "8.23.1"
   }
 }

@@ -785,3 +785,142 @@ test('worker-concurrency · 单 Worker 多槽位可并行执行多个任务', { 
   assert.deepEqual(rows.map((r: { status: string }) => r.status), ['done', 'done'])
   assert.equal(peak, 2)
 })
+
+test('stuck-object-io · 挂起的对象读取会被限时中断并允许停机或接管，不会无限续租', { timeout: 10_000 }, async t => {
+  const { db, objects } = s
+  const id = await submit(db, randomUUID(), 'fix', 'offline')
+  // Advance to waiting so the run has a real checkpoint snapshot in object storage.
+  await assert.rejects(processJob(s, (await claim(db, 'seed', 15_000))!))
+  const { rows: [waiting] } = await db.query('SELECT approval FROM tiny_runs WHERE id=$1', [id])
+  await action(db, id, { id: waiting.approval.id, allow: true })
+
+  // 1. A hung objects.get that ignores AbortSignal is still aborted immediately on graceful worker stop.
+  const readStarted = Promise.withResolvers<void>()
+  const releaseHang = Promise.withResolvers<void>()
+  const hungObjects = {
+    ...objects,
+    async get(key: string) {
+      readStarted.resolve()
+      await releaseHang.promise
+      return objects.get(key)
+    },
+  }
+  const stopHung = worker({ ...s, objects: hungObjects }, 'hung-worker', 2000, { pollMs: 50, jitterMs: 0, objectTimeoutMs: 5000 })
+  await readStarted.promise
+  const stopStarted = Date.now()
+  await stopHung()
+  releaseHang.resolve()
+  assert.ok(Date.now() - stopStarted < 1500, 'worker stop should not wait for hung object I/O')
+  const { rows: [afterStop] } = await db.query('SELECT status FROM tiny_runs WHERE id=$1', [id])
+  assert.equal(afterStop.status, 'queued')
+
+  // 2. Without stop(), objectTimeoutMs bounds the hung read so lease renewal stops and another worker takes over.
+  const readStarted2 = Promise.withResolvers<void>()
+  const releaseHang2 = Promise.withResolvers<void>()
+  const hungOnce = {
+    ...objects,
+    async get(key: string) {
+      readStarted2.resolve()
+      await releaseHang2.promise
+      return objects.get(key)
+    },
+  }
+  const stopTimeout = worker({ ...s, objects: hungOnce }, 'timeout-worker', 600, { pollMs: 5000, jitterMs: 0, objectTimeoutMs: 150 })
+  t.after(async () => {
+    releaseHang2.resolve()
+    await stopTimeout()
+  })
+  await readStarted2.promise
+  // Wait past objectTimeoutMs (150ms) + leaseMs (600ms) while timeout-worker stays alive:
+  // lease must NOT be renewed while object I/O timed out, so healthy-worker can take over!
+  await wait(850)
+  const recovered = await claim(db, 'healthy-worker', 15_000)
+  assert.equal(recovered?.id, id)
+  await processJob(s, recovered!)
+  const { rows: [done] } = await db.query('SELECT status, verification FROM tiny_runs WHERE id=$1', [id])
+  assert.equal(done.status, 'done')
+  assert.equal(done.verification.status, 'passed')
+  releaseHang2.resolve()
+  await stopTimeout()
+})
+
+test('wall-clock-budget · 慢检查点读取与写入受 maxWallMs 约束并计入预算', { timeout: 10_000 }, async () => {
+  const { db, objects } = s
+  // 1. Slow checkpoint write is aborted at maxWallMs (1000ms) even when objectTimeoutMs is 5000ms.
+  const writeId = await submit(db, randomUUID(), 'fix', 'offline')
+  await db.query(
+    `UPDATE tiny_runs SET context = jsonb_set(context, '{runtime,config,budget,maxWallMs}', '1000'::jsonb, true) WHERE id=$1`,
+    [writeId],
+  )
+  const slowPut = {
+    ...objects,
+    async put(key: string, data: Buffer, signal?: AbortSignal) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 4000)
+        signal?.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason) }, { once: true })
+      })
+      return objects.put(key, data, signal)
+    },
+  }
+  const writeJob = (await claim(db, 'wall-write-worker', 15_000))!
+  assert.equal(writeJob.id, writeId)
+  const writeStarted = Date.now()
+  await processJob({ ...s, objects: slowPut }, writeJob, undefined, { objectTimeoutMs: 5000 })
+  assert.ok(Date.now() - writeStarted < 2500, 'checkpoint write should abort at maxWallMs')
+  const { rows: [writeFailed] } = await db.query('SELECT status, answer, published FROM tiny_runs WHERE id=$1', [writeId])
+  assert.equal(writeFailed.status, 'failed')
+  assert.equal(writeFailed.published, false)
+  assert.match(writeFailed.answer, /wall-clock run budget/)
+
+  // 2. Slow setup checkpoint read enforces remaining maxWallMs (1000ms - 900ms prior elapsed = 100ms).
+  const readId = await submit(db, randomUUID(), 'fix', 'offline')
+  await assert.rejects(processJob(s, (await claim(db, 'seed-wall', 15_000))!))
+  const { rows: [waiting] } = await db.query('SELECT approval FROM tiny_runs WHERE id=$1', [readId])
+  await action(db, readId, { id: waiting.approval.id, allow: true })
+  await db.query(
+    `UPDATE tiny_runs SET elapsed_ms = 900,
+      context = jsonb_set(context, '{runtime,config,budget,maxWallMs}', '1000'::jsonb, true) WHERE id=$1`,
+    [readId],
+  )
+  const slowGet = {
+    ...objects,
+    async get(key: string, signal?: AbortSignal) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 4000)
+        signal?.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason) }, { once: true })
+      })
+      return objects.get(key, signal)
+    },
+  }
+  const readJob = (await claim(db, 'wall-read-worker', 15_000))!
+  assert.equal(readJob.id, readId)
+  const readStarted = Date.now()
+  await processJob({ ...s, objects: slowGet }, readJob, undefined, { objectTimeoutMs: 5000 })
+  assert.ok(Date.now() - readStarted < 600, 'setup checkpoint read should enforce remaining wall-clock budget (100ms)')
+  const { rows: [readFailed] } = await db.query('SELECT status, answer, published FROM tiny_runs WHERE id=$1', [readId])
+  assert.equal(readFailed.status, 'failed')
+  assert.equal(readFailed.published, false)
+  assert.match(readFailed.answer, /wall-clock run budget/)
+
+  // 3. Slow checkpoint upload before approval persists upload duration into tiny_runs.elapsed_ms.
+  const approvalId = await submit(db, randomUUID(), 'fix', 'offline')
+  await db.query(
+    `UPDATE tiny_runs SET context = jsonb_set(context, '{runtime,config,budget,maxWallMs}', '3000'::jsonb, true) WHERE id=$1`,
+    [approvalId],
+  )
+  let putCount = 0
+  const delayedApprovalPut = {
+    ...objects,
+    async put(key: string, data: Buffer, signal?: AbortSignal) {
+      putCount++
+      // Delay the final upload right before entering waiting for approval.
+      if (putCount === 8) await wait(400)
+      return objects.put(key, data, signal)
+    },
+  }
+  await assert.rejects(processJob({ ...s, objects: delayedApprovalPut }, (await claim(db, 'upload-wall-worker', 15_000))!))
+  const { rows: [waitingRow] } = await db.query('SELECT status, elapsed_ms FROM tiny_runs WHERE id=$1', [approvalId])
+  assert.equal(waitingRow.status, 'waiting')
+  assert.ok(waitingRow.elapsed_ms >= 350, `expected persisted elapsed_ms to include 400ms upload, got ${waitingRow.elapsed_ms}`)
+  await action(db, approvalId)
+})

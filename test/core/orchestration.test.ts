@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { createServer, type ServerResponse } from 'node:http'
 import { test, type TestContext } from 'node:test'
 import pg from 'pg'
-import { currentTeamPlan, runTeamTool, teamTools, type TeamToolInput } from '../../src/core/orchestration/index.ts'
+import { currentTeamPlan, runTeamTool, teamTools, type ChildOutcome, type ChildSpend, type ChildStore, type TeamSpan, type TeamToolInput } from '../../src/core/orchestration/index.ts'
+import { RunBudget } from '../../src/core/budget.ts'
+import { LostLease } from '../../src/infra/db.ts'
 import type { Call, Turn } from '../../src/core/runtime.ts'
 
 function input(name: string, args: Call['args'], options: Partial<TeamToolInput> = {}): TeamToolInput {
@@ -211,4 +213,147 @@ test('child timeout preserves a successful sibling and parent abort discards all
   abort.abort()
   assert.deepEqual(await active, { status: 'interrupted', text: 'Team tool cancelled.' })
   assert.ok(!tasks.includes('Queued'))
+})
+
+test('shared RunBudget caps combined subagent calls, childStore reuses completed children, and children inherit project skills', async t => {
+  // 1. Unified RunBudget caps total model calls across 4 children requesting 6 steps each.
+  let modelCalls = 0
+  await mockGateway(t, (body, response) => {
+    modelCalls++
+    const task = body.messages.find(m => m.role === 'user' && !m.content?.startsWith('Project skill'))?.content ?? ''
+    if (task.startsWith('Skill task')) {
+      const toolResult = body.messages.find(m => m.role === 'tool')?.content
+      if (toolResult) reply(response, 'Loaded: ' + toolResult)
+      else reply(response, { name: 'load_skill', args: { name: 'repo-conventions' } })
+      return
+    }
+    if (task.startsWith('Durable')) {
+      reply(response, 'Done ' + task)
+      return
+    }
+    // Always request another read to attempt exhausting maxSteps=6 per child.
+    reply(response, { name: 'list_files', args: { path: '.' } })
+  })
+
+  const budget = new RunBudget({ maxTotalCalls: 5, maxTotalTokens: 200_000, maxWallMs: 60_000 })
+  budget.reserveCall() // Simulate 1 parent call already consumed.
+  const capped = await runTeamTool(input('delegate_agents', {
+    concurrency: 2,
+    tasks: [
+      { id: 'c1', task: 'Work 1', maxSteps: 6 },
+      { id: 'c2', task: 'Work 2', maxSteps: 6 },
+      { id: 'c3', task: 'Work 3', maxSteps: 6 },
+      { id: 'c4', task: 'Work 4', maxSteps: 6 },
+    ],
+  }, {
+    model: 'openai:mock',
+    budget,
+    enabledTools: ['delegate_agents', 'list_files'],
+  }))
+  assert.ok(modelCalls <= 4, `expected <=4 child calls under shared 5-call budget, got ${modelCalls}`)
+  assert.equal(budget.snapshot().calls, 5)
+  const cappedChildren = JSON.parse(capped.text).children as ChildOutcome[]
+  assert.ok(cappedChildren.some(c => c.status === 'budget'))
+
+  // 2. Durable childStore persists incremental spend (even for timed-out children) and replays finished children.
+  const saved = new Map<string, { outcome: ChildOutcome, spans: TeamSpan[], spend: ChildSpend }>()
+  const spendLog = new Map<string, ChildSpend>()
+  const childStore: ChildStore = {
+    async load(callId, childId, taskHash) {
+      return saved.get(`${callId}:${childId}:${taskHash}`) ?? null
+    },
+    async recordSpend(callId, childId, _taskHash, _mode, delta) {
+      const key = `${callId}:${childId}`
+      const cur = spendLog.get(key) ?? { calls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 }
+      spendLog.set(key, {
+        calls: cur.calls + delta.calls,
+        inputTokens: cur.inputTokens + delta.inputTokens,
+        outputTokens: cur.outputTokens + delta.outputTokens,
+        totalTokens: cur.totalTokens + delta.totalTokens,
+      })
+    },
+    async save(callId, childId, taskHash, outcome, spans, spend) {
+      saved.set(`${callId}:${childId}:${taskHash}`, { outcome, spans, spend })
+    },
+  }
+  const beforeDurable = modelCalls
+  const firstBatch = await runTeamTool(input('delegate_agents', {
+    concurrency: 1,
+    tasks: [{ id: 'a', task: 'Durable A' }, { id: 'b', task: 'Durable B' }],
+  }, { model: 'openai:mock', childStore, epoch: 1, step: 1 }))
+  assert.equal(firstBatch.status, 'ok')
+  assert.equal(modelCalls, beforeDurable + 2)
+  assert.equal([...saved.values()][0].spend.calls, 1)
+  assert.equal(spendLog.get('run/1:a')?.calls, 1)
+  assert.equal(spendLog.get('run/1:a')?.totalTokens, 13)
+
+  // Simulate takeover on epoch 2 where child 'a' finished, while child 'b' crashed/timed out after 1 billed call:
+  // both children's prior spend must be accounted for before retrying 'b'.
+  for (const key of [...saved.keys()]) if (key.includes(':b:')) saved.delete(key)
+  const recoveredBudget = new RunBudget({ maxTotalCalls: 2, maxTotalTokens: 200_000, maxWallMs: 60_000 })
+  for (const sp of spendLog.values()) recoveredBudget.reconcile(sp)
+  const afterCrash = await runTeamTool(input('delegate_agents', {
+    concurrency: 1,
+    tasks: [{ id: 'a', task: 'Durable A' }, { id: 'b', task: 'Durable B' }],
+  }, { model: 'openai:mock', childStore, budget: recoveredBudget, epoch: 2, step: 1 }))
+  assert.equal(afterCrash.status, 'ok')
+  assert.equal(modelCalls, beforeDurable + 2) // Budget (2 calls) already consumed by a + crashed b; b hits budget!
+  assert.equal(recoveredBudget.snapshot().calls, 2)
+  const recoveredChildren = JSON.parse(afterCrash.text).children as ChildOutcome[]
+  assert.equal(recoveredChildren[0].cached, true)
+  assert.equal(recoveredChildren[1].status, 'budget')
+  assert.ok(afterCrash.teamSpans?.every(s => s.id.startsWith('a2/t1/')))
+
+  // LostLease on reservation and DB errors on token persistence must propagate without saving outcomes.
+  let savedOnError = false
+  const lostLeaseStore: ChildStore = {
+    async load() { return null },
+    async recordSpend() { throw new LostLease() },
+    async save() { savedOnError = true },
+  }
+  await assert.rejects(
+    runTeamTool(input('delegate_agents', { tasks: [{ id: 'lost', task: 'Durable L' }] }, {
+      model: 'openai:mock', childStore: lostLeaseStore,
+    })),
+    LostLease,
+  )
+  // Delayed token persistence failure must block a 2nd paid model dispatch and prevent saving outcomes.
+  const callsBeforeTokenFail = modelCalls
+  const tokenFailStore: ChildStore = {
+    async load() { return null },
+    async recordSpend(_c, _id, _h, _m, delta) {
+      if (delta.totalTokens > 0) {
+        await new Promise(r => setTimeout(r, 25))
+        throw new Error('token persistence failed')
+      }
+    },
+    async save() { savedOnError = true },
+  }
+  await assert.rejects(
+    runTeamTool(input('delegate_agents', { tasks: [{ id: 'tok', task: 'Work T', maxSteps: 3 }] }, {
+      model: 'openai:mock', childStore: tokenFailStore, enabledTools: ['delegate_agents', 'list_files'],
+    })),
+    /token persistence failed/,
+  )
+  assert.equal(modelCalls, callsBeforeTokenFail + 1)
+  assert.equal(savedOnError, false)
+
+  // 3. Project skills inheritance: child loads a project custom skill successfully.
+  const skillRes = await runTeamTool(input('delegate_agents', {
+    tasks: [{ id: 'sk', task: 'Skill task', tools: ['load_skill'] }],
+  }, {
+    model: 'openai:mock',
+    files: { 'README.md': 'hi' },
+    projectSkills: [{
+      name: 'repo-conventions',
+      path: 'skills/repo-conventions/SKILL.md',
+      description: 'Project coding standards',
+      body: 'Always run tests before finishing.',
+    }],
+    enabledTools: ['delegate_agents', 'load_skill'],
+  }))
+  assert.equal(skillRes.status, 'ok')
+  const skillChild = JSON.parse(skillRes.text).children[0] as ChildOutcome
+  assert.equal(skillChild.status, 'completed')
+  assert.match(skillChild.answer, /Always run tests before finishing/)
 })

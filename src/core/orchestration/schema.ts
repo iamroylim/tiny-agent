@@ -6,7 +6,7 @@ export const planUpdate = z.strictObject({
   revision: z.int().min(0),
   items: z.array(z.strictObject({ id, title: z.string().trim().min(1).max(160), status })).max(12),
 })
-export const readOnly = ['list_files', 'read_file', 'load_skill', 'check_js','search_files'] as const
+export const readOnly = ['list_files', 'read_file', 'load_skill', 'check_js', 'search_files', 'diff_files', 'run_project_check'] as const
 const childTask = z.strictObject({
   id,
   task: z.string().trim().min(1).max(2500),

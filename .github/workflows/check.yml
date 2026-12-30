@@ -16,6 +16,32 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - run: npm ci --ignore-scripts
       - run: npm run check
       - run: npm run demo
+      - if: runner.os == 'Linux'
+        name: Smoke-test production worker image with isolated TS project check
+        run: |
+          docker build -t tiny-agent-worker:ci .
+          docker run --rm --read-only --cap-drop=ALL \
+            --security-opt no-new-privileges:true \
+            --security-opt seccomp=unconfined \
+            --security-opt apparmor=unconfined \
+            --tmpfs /tmp:size=64m,mode=1777 \
+            --entrypoint node tiny-agent-worker:ci --input-type=module -e "
+            import assert from 'node:assert/strict'
+            import { runProjectCheck } from './src/sandbox/project-check.ts'
+            const files = {
+              'package.json': JSON.stringify({ type: 'module' }),
+              'src/math.ts': 'export function mul(a: number, b: number): number { return a * b }\n',
+              'test/math.test.ts': \"import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { mul } from '../src/math.ts'\ntest('mul', () => assert.equal(mul(3, 4), 12))\n\",
+            }
+            const tc = await runProjectCheck(files, { kind: 'typecheck' })
+            assert.equal(tc.passed, true, tc.stdout + tc.stderr)
+            assert.equal(tc.sandbox, 'bwrap+node-permission')
+            const tr = await runProjectCheck(files, { kind: 'test' })
+            assert.equal(tr.passed, true, tr.stdout + tr.stderr)
+            assert.equal(tr.sandbox, 'bwrap+node-permission')
+          "

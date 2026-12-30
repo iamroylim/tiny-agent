@@ -56,6 +56,29 @@ export function agendaReply(turn:Turn) {
   return period+'\n'+(rows.length ? rows.map(formatBooking).join('\n') : '该时段暂无安排。')+'\n本轮仅查询，未写入日历。'
 }
 
+const negatedWrite = /(?:(?:未|没有|没能|未能|没|无法|不能|尚未|不会|不再|并未|暂未|暂无|不要|别|并非|并不是)\s*(?:为您|为你|帮你|帮您)?\s*(?:把|将)?[^，,。！？!?；;]{0,20}(?:写入|添加|加入|录入|记入|保存|预约|安排|创建|更改|预订|确认|完成|成功)|(?:no\s+(?:calendar|event|schedule|meeting|lesson|appointment|booking|session|class)s?\s+(?:has\s+been|have\s+been|is|was|are|were)|nothing\s+(?:has\s+been|is|was)|(?:you|we|it|that)(?:'re|'s|\s+(?:are|is|was|were))\s+not|(?:you|we)\s+aren't|(?:not|never|did\s+not|didn't|has\s+not|hasn't|have\s+not|haven't|is\s+not|isn't|was\s+not|wasn't|are\s+not|aren't|were\s+not|weren't|won't|will\s+not|cannot|can't|unable\s+to)(?:\s+been)?)\s+(?:all\s+|now\s+|successfully\s+|already\s+)?(?:add(?:ed)?|book(?:ed)?|schedul(?:e|ed)|creat(?:e|ed)|writ(?:e|ten)|reserv(?:e|ed)|confirm(?:ed)?|set(?:\s+up)?))/gi
+// Disposal constructions (把/将) require explicit completion evidence so clarifying questions and offers never false-positive.
+const writeClaim = /(?:(?:已|已经|刚刚|刚才)(?:成功|顺利)?(?:为您|为你|帮你|帮您)?(?:写入|添加|加入|录入|记入|预约|安排|创建|登记|预留|排好|订好)|(?:已|已经|刚刚|刚才|成功|顺利)(?:为您|为你|帮你|帮您)?(?:把|将)[^，,。！？!?；;]{1,36}(?:写入|添加|加入|录入|记入|保存|同步|安排|预约)(?:了|到|进|好)?|(?:我|我们)?(?:为您|为你|帮你|帮您)?(?:把|将)[^，,。！？!?；;]{1,36}(?:写入|添加|加入|录入|记入|保存|同步|安排|预约)(?:[^，,。！？!?；;]{0,12}(?:日历|日程)了|好了|完了|成功)|(?:成功|顺利)(?:为您|为你|帮你|帮您)?(?:写入|添加|加入|预约|安排|创建)|(?:日历|日程|课程|会议|活动|约会|预约|预订|提醒)[^，,。！？!?；;]{0,16}(?:已|已经)(?:写入|添加|加入|预约|安排|创建|确认|完成|生效|成功|排好|订好)|(?:预约|预订|日程|会议|课程|活动)[^，,。！？!?；;]{0,12}(?:成功|已确认|已生效|已完成)|(?:i|we)(?:'ve|\s+have)?\s+(?:just\s+|now\s+|successfully\s+|already\s+)?(?:added|booked|scheduled|created|written|reserved|confirmed|set\s+up)\b|(?:you(?:'re|\s+are)|we(?:'re|\s+are)|it(?:'s|\s+(?:is|was|has\s+been))|that(?:'s|\s+(?:is|was|has\s+been))|(?:calendar|event|schedule|meeting|lesson|appointment|booking|session|slot|time|class)s?\s+(?:is|was|are|were|has\s+been|have\s+been)|(?:has|have)\s+been)\s+(?:all\s+|now\s+|successfully\s+|already\s+)?(?:added|booked|scheduled|created|written|reserved|confirmed|set(?:\s+up)?)\b|(?:successfully\s+)?(?:added|booked|scheduled|created|written|reserved)\s+(?:your|the|this|an?)\s+(?:calendar|event|schedule|meeting|lesson|appointment|booking|session|class)\b)/i
+const interrogativeClause = /[?？]\s*$|^(?:请问|是否|要不要|想不想|需要|可以|能否|要我|你要|你想|你希望|would\s+you|do\s+you|should\s+i|shall\s+i|can\s+i|could\s+i|may\s+i)\b|(?:吗|呢|几点|什么时候|哪一天|哪天)[?？。！？!]?\s*$/i
+
+export function claimsCalendarWrite(answer: string): boolean {
+  const normalized = answer
+    .normalize('NFKC')
+    .replace(/[\u2018\u2019\u02bc]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
+  const clauses = normalized
+    .split(/(?<=[，,。\n！？!?；;])|(?<=\.)(?=\s|$)/)
+    .map(s => s.trim())
+    .filter(Boolean)
+  return clauses.some(clause => {
+    if (interrogativeClause.test(clause)) return false
+    const stripped = clause.replace(negatedWrite, '')
+    return writeClaim.test(stripped)
+  })
+}
+
+export const unverifiedCalendarReply = '未检测到已批准的日历写入回执，本轮未更改本地日历。'
+
 // Only the decision is scripted. Reads, approval, checkpoint recovery and writes use the normal Worker.
 export function personalExample(personal:PersonalContext, turns:Turn[]): Call | {answer:string} {
   const {input, travelMinutes, now} = personal

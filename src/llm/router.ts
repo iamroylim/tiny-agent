@@ -181,6 +181,7 @@ export type Routing = {
   signal?: AbortSignal
   breaker?: RouteBreaker
   timeouts?: ModelTimeouts
+  onRequest?: () => void | Promise<void>
   record?: (attempts: RouteAttempt[]) => Promise<void>
 }
 
@@ -226,6 +227,9 @@ export function routed(hooks: Routing, request: typeof fetch,
         // Re-check immediately before network dispatch in case a concurrent attempt opened cooldown during record/compile.
         const cooling = hooks.breaker?.cooldownRemaining(model) ?? 0
         if (cooling > 0) throw new RouteCoolingError(cooling)
+        signal.throwIfAborted()
+        // Reserve the budget slot only after confirming the candidate will actually be dispatched.
+        await hooks.onRequest?.()
         observedVersion = hooks.breaker?.snapshot(model)
         httpAttempts++
         const res = await request(url, init)
