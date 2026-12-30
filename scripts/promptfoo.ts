@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { baseline, compile, grade } from '../src/observability/promptfoo.ts'
+import { baseline, compile, grade } from '../src/observability/eval-suite.ts'
 
 const args = process.argv.slice(2)
 const path = args.find(a => !a.startsWith('--')) ?? 'eval/suite.yaml'

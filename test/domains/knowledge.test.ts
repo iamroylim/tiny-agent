@@ -4,13 +4,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { addDoc, addPrompt, approveDoc, initKnowledge, library, retrieve } from '../../src/domains/memory/knowledge.ts'
-import { lab } from '../../src/infra/bootstrap.ts'
+import { connectLocalStorage } from '../../src/infra/bootstrap.ts'
 
-let services: Awaited<ReturnType<typeof lab>>
+let services: Awaited<ReturnType<typeof connectLocalStorage>>
 let dir: string
 before(async () => {
   dir = await mkdtemp(join(tmpdir(), 'tiny-knowledge-'))
-  services = await lab(dir)
+  services = await connectLocalStorage(dir)
   await initKnowledge(services.db)
 })
 after(async () => {

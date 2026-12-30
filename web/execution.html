@@ -51,7 +51,7 @@ nav button{font-size:12px}.board{padding:13px}.grid{grid-template-columns:1fr}.b
 <div class="board">
 <section id="map">
 <div class="box blue"><small>Console · HTTP / SSE</small><h3>会话控制</h3><p>新会话 / 追问　·　只读 / 修改前审批　·　打断 / 继续 / 取消　·　撤销上一轮</p></div>
-<div class="line blue">Control 校验版本与幂等键，提交任务</div>
+<div class="line blue">API Server 校验版本与幂等键，提交任务</div>
 <div class="grid">
 <div class="box green"><h3>PostgreSQL</h3><p>会话版本、审批与租约<br>当前快照指针</p></div>
 <div class="box amber"><h3>Redis</h3><p>唤醒、取消提示、增量<br>丢通知后查询数据库</p></div>
@@ -64,16 +64,16 @@ nav button{font-size:12px}.board{padding:13px}.grid{grid-template-columns:1fr}.b
 <div class="box blue"><h3>② 请求决策</h3><p>预留步数、选择模型<br>重复检测与预算上限</p></div>
 <div class="box blue"><h3>③ 执行与保存</h3><p>权限校验、人工审批<br>保存结果后进入下一步</p></div>
 </div>
-<div class="rule">run_id / step → pending → tool result → checkpoint ↺</div></div>
-<div class="row"><div class="line purple">Decide · 模型请求</div><div class="line pink">Execute · 已授权调用</div></div>
+<div class="rule">run_id / step → pendingToolCall → toolResult → checkpoint ↺</div></div>
+<div class="row"><div class="line purple">askModel · 模型请求</div><div class="line pink">executeTool · 已授权调用</div></div>
 <div class="pair">
-<div class="box purple"><h3>模型网关</h3><p>本机模型或离线脚本。命名路由先过滤工具能力，遇 429 / 503 可切换一次。</p></div>
-<div class="box pink"><h3>沙箱管理</h3><p>按认领绑定 ID，envd 按需创建。文件用临时副本，检查走 MCP 与 QuickJS。</p></div>
+<div class="box purple"><h3>模型网关</h3><p>本机模型或 mock 脚本。命名路由先过滤工具能力，遇 429 / 503 可切换一次。</p></div>
+<div class="box pink"><h3>沙箱管理</h3><p>按租约绑定 ID，工具进程按需创建。文件用临时副本，检查走 MCP 与 QuickJS。</p></div>
 </div>
 <div class="line green">独立复核与版本发布　·　保留运行证据</div>
 <div class="pair">
 <div class="box green"><h3>Tiny Langfuse</h3><p>看审批与打断耗时、模型、沙箱 ID 和评分。</p></div>
-<div class="box amber"><h3>Tiny Promptfoo</h3><p>从 Control 独立发起评测，复用纯文本网关和 Trace，禁止执行工具。</p></div>
+<div class="box amber"><h3>Tiny Promptfoo</h3><p>从 API Server 独立发起评测，复用纯文本网关和 Trace，禁止执行工具。</p></div>
 </div>
 </section>
 <section id="example" hidden><h2 id="title"></h2><p class="caption" id="intro"></p><ol class="timeline"></ol></section>
@@ -82,13 +82,13 @@ nav button{font-size:12px}.board{padding:13px}.grid{grid-template-columns:1fr}.b
 </main>
 <script>
 const views=[
-  {note:'图中是 Cloud 部署。单机 Lab 对应使用 PGlite、进程内通知和本地文件。'},
+  {note:'图中是 Docker 多进程部署（npm run docker）。本地开发模式（npm run dev）对应使用 PGlite、进程内通知和本地文件。'},
   {title:'打断后，为什么还在第 4 步？',intro:'本机审批与恢复实验 · 短编号代表测试里产生的 UUID',rows:[
-    ['blue','步骤 1','A 读取技能','认领代数为 1。技能由 Worker 读取，此时没有文件沙箱。'],
+    ['blue','步骤 1','A 读取技能','租约版本为 lease v1。技能由 Worker 读取，此时没有文件沙箱。'],
     ['pink','步骤 2、3','绑定沙箱 #101','读文件和检查共用进程，每次都建一个干净目录。'],
     ['amber','步骤 4','任务等待批准','把 R/4 的替换提案和源码存入检查点。回收 #101，释放租约。'],
     ['purple','打断','状态改为 paused','这时批准会被拒绝。继续后回到待审批，保留原提案。'],
-    ['pink','批准','B 接管 R/4，绑定 #104','执行权代数为 2。B 核对原替换内容，应用一次已获准的编辑。'],
+    ['pink','批准','B 接管 R/4，绑定 #104','租约版本为 lease v2。B 核对原替换内容，应用一次已获准的编辑。'],
     ['green','步骤 5、6','验证、关闭、复核、发布','独立复核通过后，下一轮才能读到新源码。']
   ],note:'打断保留未完成的任务。取消结束它。拒绝只针对这一条工具提案。实验命令为 npm run experiment -- sandbox-id 和 npm run experiment -- conversation。'},
   {title:'撤销两次，为什么版本号还在增长？',intro:'每次发布和撤销都推进 revision，用它拒绝旧页面发来的迟到操作。',rows:[

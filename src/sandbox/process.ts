@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { constants } from 'node:os'
-import { streamLimit } from './workspace.ts'
+import { streamLimit } from './shell-workspace.ts'
 
 export function runProcess(file: string, args: string[], options: {
   cwd?: string, env?: NodeJS.ProcessEnv, signal: AbortSignal,

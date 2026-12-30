@@ -4,8 +4,8 @@ prompts:
   - label: 包装为 JSON
     text: '{"text":"{{input}}"}'
 providers:
-  - offline:echo
-  - offline:upper
+  - mock:echo
+  - mock:upper
 tests:
   - description: 输出合法 JSON 并保留小写键名和值
     vars:

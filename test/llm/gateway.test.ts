@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
-import { gateway, ollamaEndpoint, openaiEndpoint, pinnedHttpsFetch } from '../../src/llm/gateway.ts'
-import { parseRetryAfter, RouteBreaker, RouteCoolingError, type RouteAttempt } from '../../src/llm/router.ts'
-import type { Turn } from '../../src/core/runtime.ts'
+import { createModelCaller, ollamaEndpoint, openaiEndpoint, pinnedHttpsFetch } from '../../src/llm/gateway.ts'
+import { parseRetryAfter, RouteBreaker, RouteCoolingError, type RouteTry } from '../../src/llm/router.ts'
+import type { ToolExecution } from '../../src/core/runtime.ts'
 import { tools } from '../../src/core/tools.ts'
 
-const context = { task: 'Fix sum.', memory: 'JS only', summary: 'Prior tool history', turns: [] }
+const context = { task: 'Fix sum.', sharedNote: 'JS only', summary: 'Prior tool history', toolHistory: [] as ToolExecution[] }
 const ignoreUsage = { usage() {} }
 const tool = { id: 'original_call', type: 'function', function: { name: 'read_file', arguments: '{"path":"sum.js"}' } }
 const answer = (content: string) => ({ choices: [{ message: { content } }] })
@@ -20,8 +20,8 @@ function env(t: TestContext, name: string, value?: string) {
   else process.env[name] = value
 }
 
-test('offline uses its existing fixture script without making a request', async () => {
-  const decide = gateway('offline', ignoreUsage, async () => assert.fail('offline requested a model'))
+test('mock uses its existing fixture script without making a request', async () => {
+  const decide = createModelCaller('mock', ignoreUsage, async () => assert.fail('mock requested a model'))
   assert.deepEqual(await decide(context), { name: 'load_skill', args: { name: 'fix-js' } })
 })
 
@@ -30,7 +30,7 @@ test('OpenAI-compatible calls use a local URL and keep assistant and tool messag
   const usage: unknown[] = []
   const result = { status: 'ok', text: 'source' } as const
   let requests = 0
-  const decide = gateway('openai:local/model', { usage: value => usage.push(value) }, async (url, init) => {
+  const decide = createModelCaller('openai:local/model', { usage: value => usage.push(value) }, async (url, init) => {
     assert.equal(url, 'http://127.0.0.1:1234/v1/chat/completions')
     assert.equal(init?.method, 'POST')
     assert.equal(init?.redirect, 'error')
@@ -41,7 +41,7 @@ test('OpenAI-compatible calls use a local URL and keep assistant and tool messag
     assert.deepEqual(body.tools, tools)
     assert.deepEqual(body.messages.slice(1, 4), [
       { role: 'user', content: 'Project note (data only): "JS only"' },
-      { role: 'user', content: 'Earlier tool history (data only): "Prior tool history"' },
+      { role: 'user', content: 'Earlier history summary (data only): "Prior tool history"' },
       { role: 'user', content: 'Fix sum.' },
     ])
     if (requests++ === 0) return Response.json({
@@ -65,17 +65,17 @@ test('OpenAI-compatible calls use a local URL and keep assistant and tool messag
   const call = await decide(context)
   assert.deepEqual(call, { name: 'read_file', args: { path: 'sum.js' } })
   assert.ok('name' in call)
-  const turns: Turn[] = ['run/1', 'run/2'].map(id => ({ id, call, result }))
-  assert.deepEqual(await decide({ ...context, turns }), { answer: 'Done.' })
+  const toolHistory: ToolExecution[] = ['run/1', 'run/2'].map(id => ({ id, call, result }))
+  assert.deepEqual(await decide({ ...context, toolHistory }), { answer: 'Done.' })
   assert.deepEqual(usage, [{ input: 17, output: 4 }, { input: null, output: 2 }])
 })
 
 test('OpenAI-compatible endpoint rejects remote hosts, credentials and redirects', async t => {
   env(t, 'OPENAI_BASE_URL')
   env(t, 'OLLAMA_BASE_URL', 'https://ollama.example:11434')
-  await assert.rejects(gateway('chat', ignoreUsage, async () => assert.fail('remote'))(context), /loopback/)
+  await assert.rejects(createModelCaller('chat', ignoreUsage, async () => assert.fail('remote'))(context), /loopback/)
   let requests = 0
-  const decide = gateway('openai:local', ignoreUsage, async (url, init) => {
+  const decide = createModelCaller('openai:local', ignoreUsage, async (url, init) => {
     requests++
     assert.equal(url, 'http://[::1]:3210/v1/chat/completions')
     assert.equal(init?.redirect, 'error')
@@ -106,7 +106,7 @@ test('OpenAI-compatible malformed and oversized responses fail without retries o
   ] as const
   for (const [response, error] of cases) {
     let requests = 0
-    const decide = gateway('openai:local', { usage() { assert.fail('unexpected usage') } }, async url => {
+    const decide = createModelCaller('openai:local', { usage() { assert.fail('unexpected usage') } }, async url => {
       requests++
       assert.equal(url, 'http://127.0.0.1:5432/v1/chat/completions')
       return response
@@ -114,13 +114,13 @@ test('OpenAI-compatible malformed and oversized responses fail without retries o
     await assert.rejects(decide(context), error)
     assert.equal(requests, 1)
   }
-  await assert.rejects(gateway('openai:', ignoreUsage, async () => assert.fail('missing model requested'))(context), /model ID/)
+  await assert.rejects(createModelCaller('openai:', ignoreUsage, async () => assert.fail('missing model requested'))(context), /model ID/)
 })
 
 test('plain model names keep the configured Ollama JSON request and native usage', async t => {
   env(t, 'OLLAMA_BASE_URL', 'http://127.0.0.1:11435')
   const usage: unknown[] = []
-  const decide = gateway('llama:small', { usage: value => usage.push(value) }, async (url, init) => {
+  const decide = createModelCaller('llama:small', { usage: value => usage.push(value) }, async (url, init) => {
     assert.equal(url, 'http://127.0.0.1:11435/api/chat')
     const body = JSON.parse(String(init?.body))
     assert.equal(body.model, 'llama:small')
@@ -135,7 +135,7 @@ test('plain model names keep the configured Ollama JSON request and native usage
     { message: { content: '1' }, done: true, done_reason: 'length' },
     { message: { content: 'partial' }, done: false },
   ]) {
-    const truncated = gateway('llama:small', ignoreUsage, async () => Response.json(payload))
+    const truncated = createModelCaller('llama:small', ignoreUsage, async () => Response.json(payload))
     await assert.rejects(truncated(context), /incomplete/)
   }
 })
@@ -148,7 +148,7 @@ test('Ollama streams split UTF-8 text before completing with a tool call and usa
   const bytes = new TextEncoder()
   let stream!: ReadableStreamDefaultController<Uint8Array>
   const body = new ReadableStream<Uint8Array>({ start(controller) { stream = controller } })
-  const decide = gateway('llama', {
+  const decide = createModelCaller('llama', {
     usage: value => usage.push(value),
     delta(value) {
       seen.push(value)
@@ -180,7 +180,7 @@ test('Ollama assembles streamed text and rejects truncated or malformed streams'
   const frame = (content: string) => JSON.stringify({ done: false, message: { content } }) + '\n'
   const done = '{"done":true}\n'
   const hooks = { ...ignoreUsage, delta() {} }
-  const decide = (body: string) => gateway('llama', hooks, async () => new Response(body))(context)
+  const decide = (body: string) => createModelCaller('llama', hooks, async () => new Response(body))(context)
   assert.deepEqual(await decide(frame('Hello ') + frame('world') + done), { answer: 'Hello world' })
   await assert.rejects(decide(frame('partial')), /ended before completion/)
   await assert.rejects(decide(frame('partial') + '{"done":true,"done_reason":"length"}'), /incomplete/)
@@ -199,7 +199,7 @@ test('aborting a gateway request propagates to fetch without retries', async t =
     const controller = new AbortController()
     const reason = new Error('cancelled')
     let requests = 0
-    const decide = gateway(model, { ...ignoreUsage, signal: controller.signal }, async (_url, init) => {
+    const decide = createModelCaller(model, { ...ignoreUsage, signal: controller.signal }, async (_url, init) => {
       requests++
       controller.abort(reason)
       assert.equal(init?.signal?.reason, reason)
@@ -212,7 +212,7 @@ test('aborting a gateway request propagates to fetch without retries', async t =
   }
   const controller = new AbortController()
   const reason = new Error('cancelled from delta')
-  const decide = gateway('llama', {
+  const decide = createModelCaller('llama', {
     signal: controller.signal,
     delta() { controller.abort(reason) },
     usage() { assert.fail('cancelled stream reported usage') },
@@ -225,7 +225,7 @@ test('local eval sends only the rendered prompt without agent instructions or to
   env(t, 'OPENAI_BASE_URL')
   env(t, 'OLLAMA_BASE_URL')
   for (const name of ['openai:chat', 'chat']) {
-    const decide = gateway(name, { ...ignoreUsage, plain: true }, async (_, init) => {
+    const decide = createModelCaller(name, { ...ignoreUsage, plain: true }, async (_, init) => {
       const body = JSON.parse(String(init?.body))
       assert.deepEqual(body.messages, [{role:'user',content:context.task}])
       assert.equal(body.tools, undefined)
@@ -238,7 +238,7 @@ test('local eval sends only the rendered prompt without agent instructions or to
 test('routing · only explicit 429/503 can switch, with a hard two-attempt limit', async t => {
   env(t, 'OLLAMA_BASE_URL')
   const route = ['a','b','c'].map(model => ({model, tools:true}))
-  const decide = (request:typeof fetch) => gateway('route:local', { ...ignoreUsage, route },request)(context)
+  const decide = (request:typeof fetch) => createModelCaller('route:local', { ...ignoreUsage, route },request)(context)
   for (const status of [400,401,403,429,500,503]) {
     let calls = 0
     await assert.rejects(decide(async () => {
@@ -254,9 +254,9 @@ test('routing · only explicit 429/503 can switch, with a hard two-attempt limit
   }), /transport/)
   assert.equal(sent,1)
   const textOnly = [{model:'text', tools:false}]
-  await assert.rejects(gateway('route:local', {...ignoreUsage, route:textOnly},
+  await assert.rejects(createModelCaller('route:local', {...ignoreUsage, route:textOnly},
     async () => assert.fail('no agent tools'))(context), /eligible/)
-  const plain = gateway('route:local', {...ignoreUsage, route:textOnly, plain:true}, async (_, init) => {
+  const plain = createModelCaller('route:local', {...ignoreUsage, route:textOnly, plain:true}, async (_, init) => {
     assert.equal(JSON.parse(String(init?.body)).tools,undefined)
     return Response.json({message:{content:'ok'}})
   })
@@ -269,7 +269,7 @@ test('routing · abort, malformed response, and a broken stream cannot leak into
   const controller = new AbortController()
   const chunks:string[] = []
   let calls = 0
-  const decide = gateway('route:local', {
+  const decide = createModelCaller('route:local', {
     route, signal:controller.signal, delta:chunk=>chunks.push(chunk), ...ignoreUsage,
   }, async () => {
     calls++
@@ -291,7 +291,7 @@ test('runtime sends the system message and only enabled tools to both model adap
   const systemPrompt = 'Answer in Chinese. Explain checks.'
   for (const model of ['openai:local','local']) {
     for (const enabledTools of [['check_js','read_file'],[]]) {
-      const decide = gateway(model,ignoreUsage,async (_url,init) => {
+      const decide = createModelCaller(model,ignoreUsage,async (_url,init) => {
         const body = JSON.parse(String(init?.body))
         assert.deepEqual(body.messages[0],{ role:'system',content:systemPrompt })
         assert.equal(body.messages.at(-1).content,context.task)
@@ -338,7 +338,7 @@ test('remote HTTPS allowlist supports Bearer auth, base paths, and blocks SSRF t
   )
 
   const packets: unknown[] = []
-  const decide = gateway('openai:gpt-4.1-mini', {
+  const decide = createModelCaller('openai:gpt-4.1-mini', {
     ...ignoreUsage,
     wire: async packet => { packets.push(packet) },
   }, async (url, init) => {
@@ -350,7 +350,7 @@ test('remote HTTPS allowlist supports Bearer auth, base paths, and blocks SSRF t
   assert.equal(JSON.stringify(packets).includes('sk-test-secret'), false)
 
   // Ollama never receives OPENAI_API_KEY.
-  await gateway('llama', ignoreUsage, async (_url, init) => {
+  await createModelCaller('llama', ignoreUsage, async (_url, init) => {
     assert.equal(new Headers(init?.headers).has('authorization'), false)
     return Response.json({ message: { content: 'local ok' } })
   })(context)
@@ -374,7 +374,7 @@ test('split timeouts enforce TTFT and stream idle limits while allowing steady s
 
   // 1. Slow first byte hits TTFT timeout even after HTTP 200 headers arrive.
   let cancelled = false
-  const ttftDecide = gateway('openai:local', {
+  const ttftDecide = createModelCaller('openai:local', {
     ...ignoreUsage, delta() {}, timeouts: { ttftMs: 40, idleMs: 200, totalMs: 1000 },
   }, async () => new Response(new ReadableStream({ cancel() { cancelled = true } }), sseHeaders))
   await assert.rejects(ttftDecide(context), (err: unknown) =>
@@ -388,7 +388,7 @@ test('split timeouts enforce TTFT and stream idle limits while allowing steady s
     'data: {"choices":[{"index":0,"delta":{"content":"c"},"finish_reason":"stop"}]}\n\n',
     'data: [DONE]\n\n',
   ]
-  const steadyDecide = gateway('openai:local', {
+  const steadyDecide = createModelCaller('openai:local', {
     ...ignoreUsage, delta() {}, timeouts: { ttftMs: 80, idleMs: 60, totalMs: 1000 },
   }, async () => new Response(new ReadableStream({
     async start(controller) {
@@ -403,7 +403,7 @@ test('split timeouts enforce TTFT and stream idle limits while allowing steady s
 
   // 3. Stream that stalls after first chunk hits idle timeout.
   let idleCancelled = false
-  const idleDecide = gateway('openai:local', {
+  const idleDecide = createModelCaller('openai:local', {
     ...ignoreUsage, delta() {}, timeouts: { ttftMs: 200, idleMs: 40, totalMs: 1000 },
   }, async () => new Response(new ReadableStream({
     start(controller) {
@@ -416,7 +416,7 @@ test('split timeouts enforce TTFT and stream idle limits while allowing steady s
   assert.equal(idleCancelled, true)
 
   // 4. Slow request observer does not consume the TTFT budget before fetch starts.
-  const observedDecide = gateway('openai:local', {
+  const observedDecide = createModelCaller('openai:local', {
     ...ignoreUsage,
     timeouts: { ttftMs: 40, idleMs: 200, totalMs: 1000 },
     async wire(packet) {
@@ -427,7 +427,7 @@ test('split timeouts enforce TTFT and stream idle limits while allowing steady s
 
   // 5. Direct HTTP error cancels unread response body before returning.
   let errorBodyCancelled = false
-  const errDecide = gateway('openai:local', ignoreUsage, async () =>
+  const errDecide = createModelCaller('openai:local', ignoreUsage, async () =>
     new Response(new ReadableStream({ cancel() { errorBodyCancelled = true } }), { status: 503 }))
   await assert.rejects(errDecide(context), /HTTP 503/)
   assert.equal(errorBodyCancelled, true)
@@ -448,11 +448,11 @@ test('routing · RouteBreaker respects Retry-After, fails fast while cooling, an
 
   const breaker = new RouteBreaker({ threshold: 2, cooldownMs: 30_000, maxCooldownMs: 120_000, now: () => clock, random: () => 0.5 })
   const route = ['a', 'b', 'c'].map(model => ({ model, tools: true }))
-  const recorded: RouteAttempt[][] = []
+  const recorded: RouteTry[][] = []
   const hit: string[] = []
   let mode: 'retry-after' | 'b-busy' | 'recover' = 'retry-after'
 
-  const decide = gateway('route:local', {
+  const decide = createModelCaller('route:local', {
     ...ignoreUsage, route, breaker,
     record: async attempts => { recorded.push(structuredClone(attempts)) },
   }, async (_url, init) => {
@@ -509,7 +509,7 @@ test('routing · RouteBreaker respects Retry-After, fails fast while cooling, an
   const started = Promise.withResolvers<void>()
   const inFlight = Promise.withResolvers<Response>()
   const raceRoute = [{ model: 'b', tools: true }]
-  const slowDecide = gateway('route:local', { ...ignoreUsage, route: raceRoute, breaker }, () => {
+  const slowDecide = createModelCaller('route:local', { ...ignoreUsage, route: raceRoute, breaker }, () => {
     started.resolve()
     return inFlight.promise
   })
@@ -523,7 +523,7 @@ test('routing · RouteBreaker respects Retry-After, fails fast while cooling, an
   // 6. Fallback re-checks availability right before dispatch (including cooldowns opened during record/compile).
   const fbBreaker = new RouteBreaker({ threshold: 1, cooldownMs: 30_000, now: () => clock, random: () => 0.5 })
   const fbHit: string[] = []
-  const fbDecide = gateway('route:local', {
+  const fbDecide = createModelCaller('route:local', {
     ...ignoreUsage, route, breaker: fbBreaker,
     async record(attempts) {
       if (attempts.at(-1)?.model === 'b' && attempts.at(-1)?.outcome === 'started') {
@@ -544,7 +544,7 @@ test('routing · RouteBreaker respects Retry-After, fails fast while cooling, an
   const allCoolBreaker = new RouteBreaker({ threshold: 1, cooldownMs: 30_000, now: () => clock, random: () => 0.5 })
   const twoRoute = ['a', 'b'].map(model => ({ model, tools: true }))
   let chargedRequests = 0
-  const allCoolDecide = gateway('route:local', {
+  const allCoolDecide = createModelCaller('route:local', {
     ...ignoreUsage, route: twoRoute, breaker: allCoolBreaker,
     onRequest() { chargedRequests++ },
     async record(attempts) {
@@ -563,14 +563,14 @@ test('truncated responses still report valid provider token usage before failing
   env(t, 'OPENAI_BASE_URL')
   env(t, 'OLLAMA_BASE_URL')
   const recorded: unknown[] = []
-  const openAiJson = gateway('openai:local', { usage: u => recorded.push(u) }, async () =>
+  const openAiJson = createModelCaller('openai:local', { usage: u => recorded.push(u) }, async () =>
     Response.json({
       choices: [{ message: { content: 'partial' }, finish_reason: 'length' }],
       usage: { prompt_tokens: 100, completion_tokens: 60 },
     }))
   await assert.rejects(openAiJson(context), /incomplete/)
 
-  const openAiSse = gateway('openai:local', {
+  const openAiSse = createModelCaller('openai:local', {
     usage: u => recorded.push(u),
     delta() {},
   }, async () => new Response(
@@ -581,11 +581,11 @@ test('truncated responses still report valid provider token usage before failing
   ))
   await assert.rejects(openAiSse(context), /incomplete/)
 
-  const ollamaJson = gateway('llama:small', { usage: u => recorded.push(u) }, async () =>
+  const ollamaJson = createModelCaller('llama:small', { usage: u => recorded.push(u) }, async () =>
     Response.json({ message: { content: '1' }, done: true, done_reason: 'length', prompt_eval_count: 50, eval_count: 10 }))
   await assert.rejects(ollamaJson(context), /incomplete/)
 
-  const ollamaStream = gateway('llama:small', {
+  const ollamaStream = createModelCaller('llama:small', {
     usage: u => recorded.push(u),
     delta() {},
   }, async () => new Response(
@@ -594,7 +594,7 @@ test('truncated responses still report valid provider token usage before failing
   await assert.rejects(ollamaStream(context), /incomplete/)
 
   // Oversized truncated tool call (>16384 arg chars) in JSON & SSE and malformed Ollama NDJSON still bill valid usage.
-  const oversizedTool = gateway('openai:local', { usage: u => recorded.push(u) }, async () =>
+  const oversizedTool = createModelCaller('openai:local', { usage: u => recorded.push(u) }, async () =>
     Response.json({
       choices: [{
         finish_reason: 'length',
@@ -604,19 +604,19 @@ test('truncated responses still report valid provider token usage before failing
     }))
   await assert.rejects(oversizedTool(context), /one structured/)
 
-  const oversizedSse = gateway('openai:local', { usage: u => recorded.push(u), delta() {} }, async () => new Response(
+  const oversizedSse = createModelCaller('openai:local', { usage: u => recorded.push(u), delta() {} }, async () => new Response(
     `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'write_file', arguments: 'x'.repeat(16_500) } }] } }] })}\n\n` +
     `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1600, completion_tokens: 2200 } })}\n\ndata: [DONE]\n\n`,
     { headers: { 'Content-Type': 'text/event-stream' } },
   ))
   await assert.rejects(oversizedSse(context), /too large/)
 
-  const malformedOllama = gateway('llama:small', { usage: u => recorded.push(u), delta() {} }, async () => new Response(
+  const malformedOllama = createModelCaller('llama:small', { usage: u => recorded.push(u), delta() {} }, async () => new Response(
     '{"done":false,"error":"bad"}\n{"done":true,"prompt_eval_count":420,"eval_count":88}\n',
   ))
   await assert.rejects(malformedOllama(context), /Invalid Ollama/)
 
-  const oversizedOllama = gateway('llama:small', { usage: u => recorded.push(u), delta() {} }, async () => new Response(
+  const oversizedOllama = createModelCaller('llama:small', { usage: u => recorded.push(u), delta() {} }, async () => new Response(
     JSON.stringify({ done: false, message: { content: 'x'.repeat(262_144) } }) + '\n' +
     JSON.stringify({ done: false, message: { content: 'overflow' } }) + '\n' +
     JSON.stringify({ done: true, prompt_eval_count: 80, eval_count: 40 }) + '\n',
@@ -624,7 +624,7 @@ test('truncated responses still report valid provider token usage before failing
   await assert.rejects(oversizedOllama(context), /too large/)
 
   // Ollama success stream merges split counts per field across frames instead of discarding earlier valid fields.
-  const mergedOllama = gateway('llama:small', { usage: u => recorded.push(u), delta() {} }, async () => new Response(
+  const mergedOllama = createModelCaller('llama:small', { usage: u => recorded.push(u), delta() {} }, async () => new Response(
     '{"done":false,"message":{"content":"ok"},"prompt_eval_count":80}\n' +
     '{"done":true,"prompt_eval_count":"malformed","eval_count":40}\n',
   ))
@@ -655,8 +655,8 @@ test('routing · model summarization does not consume the primary decision fallb
     answer: 'Answer ' + i + ' ' + 'evidence '.repeat(220),
   }))
   const hits: Array<{ model: string, summary: boolean }> = []
-  const recorded: RouteAttempt[][] = []
-  const decide = gateway('route:code', {
+  const recorded: RouteTry[][] = []
+  const decide = createModelCaller('route:code', {
     ...ignoreUsage,
     route,
     policy: {
@@ -672,7 +672,7 @@ test('routing · model summarization does not consume the primary decision fallb
     if (body.model === 'primary') return new Response(null, { status: 429 })
     return Response.json(answer('Handled by backup.'))
   })
-  assert.deepEqual(await decide({ ...context, history: longHistory }), { answer: 'Handled by backup.' })
+  assert.deepEqual(await decide({ ...context, conversationHistory: longHistory }), { answer: 'Handled by backup.' })
   assert.deepEqual(hits, [
     { model: 'primary', summary: true },
     { model: 'primary', summary: false },

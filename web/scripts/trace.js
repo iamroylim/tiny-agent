@@ -155,12 +155,12 @@ const styles = `
 `;
 
 const kinds = new Map(Object.entries({
-  agent: 'Agent', generation: '模型', tool: '工具', approval: '审批', pause: '打断',
+  agent: 'Agent', generation: '模型', decision: '决策', tool: '工具', approval: '审批', pause: '打断',
   review: '复核', retrieval: '检索', evaluator: '评估',
 }));
 
 const statuses = new Map(Object.entries({
-  queued: ['排队中', 'pending'], pending: ['待处理', 'pending'],
+  queued: ['排队中', 'pending'], pending: ['待处理', 'pending'], requeued: ['已重新入队', 'pending'],
   waiting: ['待审批', 'pending'], paused: ['已打断', 'pending'], running: ['运行中', 'pending'],
   done: ['已结束', 'success'], ok: ['成功', 'success'], success: ['成功', 'success'],
   pass: ['通过', 'success'], completed: ['已完成', 'success'], closed: ['已结束'],

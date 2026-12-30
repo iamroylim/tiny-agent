@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { contextDefaults, prepareContext } from '../../src/core/context.ts'
-import { runLoop, startRun, type Turn } from '../../src/core/runtime.ts'
+import { contextDefaults, fitContextToBudget } from '../../src/core/context.ts'
+import { createLoopState, runAgentLoop, type ToolExecution } from '../../src/core/runtime.ts'
 import { tools } from '../../src/core/tools.ts'
-import { gateway, type Usage } from '../../src/llm/gateway.ts'
+import { createModelCaller, type Usage } from '../../src/llm/gateway.ts'
 import { modelReasoningLimit } from '../../src/llm/reasoning.ts'
 
-const ctx = { task: 'Fix sum.', memory: '', turns: [] as Turn[] }
+const ctx = { task: 'Fix sum.', sharedNote: '', toolHistory: [] as ToolExecution[] }
 const sseHeaders = { headers: { 'Content-Type': 'text/event-stream' } }
 const sseEvent = (data: unknown) => `data: ${JSON.stringify(data)}\n\n`
 const sseDelta = (delta: object, finish_reason: string | null = null) =>
@@ -20,7 +20,7 @@ test('reasoning · OpenAI and Ollama separate native thinking, split leading <th
 
   // 1. OpenAI SSE: native reasoning_content routes ONLY to thinking(), captures reasoning_tokens, and forwards reasoning_effort.
   let sentBody: Record<string, unknown> | undefined
-  const openaiDecide = gateway('openai:deepseek-reasoner', {
+  const openaiDecide = createModelCaller('openai:deepseek-reasoner', {
     usage: u => usages.push(u),
     delta: c => seenDelta.push(c),
     thinking: c => seenThought.push(c),
@@ -51,7 +51,7 @@ test('reasoning · OpenAI and Ollama separate native thinking, split leading <th
 
   // o-series candidates use max_completion_tokens even without reasoningEffort; generic compatible models keep max_tokens.
   let o3Body: Record<string, unknown> | undefined
-  await gateway('openai:o3', { usage() {} }, async (_url, init) => {
+  await createModelCaller('openai:o3', { usage() {} }, async (_url, init) => {
     o3Body = JSON.parse(String(init?.body))
     return Response.json({ choices: [{ message: { content: 'ok' } }] })
   })(ctx)
@@ -59,7 +59,7 @@ test('reasoning · OpenAI and Ollama separate native thinking, split leading <th
   assert.equal('max_tokens' in (o3Body ?? {}), false)
 
   let compatBody: Record<string, unknown> | undefined
-  await gateway('openai:local', { usage() {} }, async (_url, init) => {
+  await createModelCaller('openai:local', { usage() {} }, async (_url, init) => {
     compatBody = JSON.parse(String(init?.body))
     return Response.json({ choices: [{ message: { content: 'ok' } }] })
   })(ctx)
@@ -69,7 +69,7 @@ test('reasoning · OpenAI and Ollama separate native thinking, split leading <th
   // 2. Streaming <think>...</think> split mid-tag across chunks separates cleanly without leaking tags into answer.
   seenDelta.length = 0
   seenThought.length = 0
-  const splitDecide = gateway('openai:local', {
+  const splitDecide = createModelCaller('openai:local', {
     usage() {},
     delta: c => seenDelta.push(c),
     thinking: c => seenThought.push(c),
@@ -90,9 +90,9 @@ test('reasoning · OpenAI and Ollama separate native thinking, split leading <th
   assert.equal(seenDelta.join(''), 'Fixed.')
 
   // Separator newlines after </think> strip identically whether arriving in one frame or across frame boundaries.
-  const sepOne = gateway('openai:local', { usage() {} }, async () =>
+  const sepOne = createModelCaller('openai:local', { usage() {} }, async () =>
     Response.json({ choices: [{ message: { content: '<think>plan</think>\r\n\nanswer' } }] }))
-  const sepSplit = gateway('openai:local', { usage() {}, delta() {} }, async () => new Response(
+  const sepSplit = createModelCaller('openai:local', { usage() {}, delta() {} }, async () => new Response(
     sseDelta({ content: '<think>plan</think>' })
     + sseDelta({ content: '\r' })
     + sseDelta({ content: '\n\nanswer' })
@@ -103,43 +103,43 @@ test('reasoning · OpenAI and Ollama separate native thinking, split leading <th
   assert.equal((await sepSplit(ctx) as { answer: string }).answer, 'answer')
 
   // 3. Literal <think> in prose or thinkTagMode:'off' is never stripped.
-  const proseDecide = gateway('openai:local', { usage() {}, thinkTagMode: 'auto' }, async () =>
+  const proseDecide = createModelCaller('openai:local', { usage() {}, thinkTagMode: 'auto' }, async () =>
     Response.json({ choices: [{ message: { content: 'Explain <think> tag usage.' } }] }))
   assert.deepEqual(await proseDecide(ctx), { answer: 'Explain <think> tag usage.' })
 
-  const offDecide = gateway('openai:local', { usage() {}, thinkTagMode: 'off' }, async () =>
+  const offDecide = createModelCaller('openai:local', { usage() {}, thinkTagMode: 'off' }, async () =>
     Response.json({ choices: [{ message: { content: '<think>keep literal</think> ok' } }] }))
   assert.deepEqual(await offDecide(ctx), { answer: '<think>keep literal</think> ok' })
 
   // Leading whitespace past the 64-char cap preserves <think> identically whether sent in one chunk or split.
   const padded = ' '.repeat(65) + '<think>literal</think> ok'
-  const paddedOne = gateway('openai:local', { usage() {} }, async () =>
+  const paddedOne = createModelCaller('openai:local', { usage() {} }, async () =>
     Response.json({ choices: [{ message: { content: padded } }] }))
   assert.deepEqual(await paddedOne(ctx), { answer: padded })
-  const paddedSplit = gateway('openai:local', { usage() {}, delta() {} }, async () => new Response(
+  const paddedSplit = createModelCaller('openai:local', { usage() {}, delta() {} }, async () => new Response(
     sseDelta({ content: ' '.repeat(65) }) + sseDelta({ content: '<think>literal</think> ok' }) + sseDelta({}, 'stop') + sseDone,
     sseHeaders,
   ))
   assert.deepEqual(await paddedSplit(ctx), { answer: padded })
 
   // 4. Unclosed <think> block fails closed as incomplete.
-  const unclosedDecide = gateway('openai:local', { usage() {} }, async () =>
+  const unclosedDecide = createModelCaller('openai:local', { usage() {} }, async () =>
     Response.json({ choices: [{ message: { content: '<think>cut off mid thought' } }] }))
   await assert.rejects(unclosedDecide(ctx), /not closed/)
 
   // 256 KiB tagged reasoning + short answer passes JSON fallback; >256 KiB UTF-8 native thought fails.
   const maxTagThought = 'a'.repeat(modelReasoningLimit)
-  const fullTagJson = gateway('openai:local', { usage() {} }, async () =>
+  const fullTagJson = createModelCaller('openai:local', { usage() {} }, async () =>
     Response.json({ choices: [{ message: { content: `<think>${maxTagThought}</think>\nok` } }] }))
   assert.deepEqual(await fullTagJson(ctx), {
     answer: 'ok',
     reasoning: { text: maxTagThought, provider: 'openai', model: 'local' },
   })
   const utf8NativeOver = '思'.repeat(90_000) // 90,000 UTF-16 code units = 270,000 UTF-8 bytes > 262,144
-  const overOpenAIJson = gateway('openai:local', { usage() {} }, async () =>
+  const overOpenAIJson = createModelCaller('openai:local', { usage() {} }, async () =>
     Response.json({ choices: [{ message: { content: 'ok', reasoning_content: utf8NativeOver } }] }))
   await assert.rejects(overOpenAIJson(ctx), /reasoning too large/)
-  const overOllamaJson = gateway('qwen3:8b', { usage() {} }, async () =>
+  const overOllamaJson = createModelCaller('qwen3:8b', { usage() {} }, async () =>
     Response.json({ message: { content: 'ok', thinking: utf8NativeOver }, done: true }))
   await assert.rejects(overOllamaJson(ctx), /reasoning too large/)
 
@@ -147,7 +147,7 @@ test('reasoning · OpenAI and Ollama separate native thinking, split leading <th
   let ollamaBody: Record<string, unknown> | undefined
   const ollamaThought: string[] = []
   const ollamaDelta: string[] = []
-  const ollamaDecide = gateway('qwen3:8b', {
+  const ollamaDecide = createModelCaller('qwen3:8b', {
     usage() {},
     delta: c => ollamaDelta.push(c),
     thinking: c => ollamaThought.push(c),
@@ -168,7 +168,7 @@ test('reasoning · OpenAI and Ollama separate native thinking, split leading <th
   assert.deepEqual(ollamaThought, ['plan A'])
   assert.deepEqual(ollamaDelta, ['Done.'])
 
-  const hugeDecide = gateway('openai:local', { usage() {}, delta() {} }, async () => new Response(
+  const hugeDecide = createModelCaller('openai:local', { usage() {}, delta() {} }, async () => new Response(
     sseDelta({ reasoning_content: 'x'.repeat(modelReasoningLimit) })
     + sseDelta({ reasoning_content: 'y' })
     + sseDelta({ content: 'ok' })
@@ -179,7 +179,7 @@ test('reasoning · OpenAI and Ollama separate native thinking, split leading <th
 
   // Exact 256 KiB UTF-8 reasoning with a surrogate pair split across two frames must not overcount by +2 bytes.
   const baseEmojis = '😀'.repeat(modelReasoningLimit / 4 - 1) // 262,140 UTF-8 bytes
-  const splitPairOpenAI = gateway('openai:local', { usage() {}, delta() {} }, async () => new Response(
+  const splitPairOpenAI = createModelCaller('openai:local', { usage() {}, delta() {} }, async () => new Response(
     sseDelta({ reasoning_content: baseEmojis + '\uD83D' })
     + sseDelta({ reasoning_content: '\uDE00' })
     + sseDelta({ content: 'ok' })
@@ -189,7 +189,7 @@ test('reasoning · OpenAI and Ollama separate native thinking, split leading <th
   const pairRes = await splitPairOpenAI(ctx)
   assert.equal('answer' in pairRes && pairRes.answer, 'ok')
   assert.equal(Buffer.byteLength(pairRes.reasoning?.text ?? '', 'utf8'), modelReasoningLimit)
-  const splitPairOllama = gateway('qwen3:8b', { usage() {}, delta() {} }, async () => new Response([
+  const splitPairOllama = createModelCaller('qwen3:8b', { usage() {}, delta() {} }, async () => new Response([
     JSON.stringify({ done: false, message: { thinking: baseEmojis + '\uD83D' } }),
     JSON.stringify({ done: false, message: { thinking: '\uDE00' } }),
     JSON.stringify({ done: false, message: { content: 'ok' } }),
@@ -199,37 +199,42 @@ test('reasoning · OpenAI and Ollama separate native thinking, split leading <th
   assert.equal(Buffer.byteLength(ollamaPairRes.reasoning?.text ?? '', 'utf8'), modelReasoningLimit)
 })
 
-test('reasoning · runLoop persists ReasoningBlock in snapshot while keeping Call, signature, and progress isolated', async () => {
-  const run = startRun('Fix sum.', 'openai:deepseek-reasoner')
+test('reasoning · runAgentLoop persists ReasoningBlock in snapshot while keeping ToolCall, signature, and progress isolated', async () => {
+  const run = createLoopState('Fix sum.', 'openai:deepseek-reasoner')
   const executedCalls: unknown[] = []
   let step = 0
-  const end = await runLoop(run, async () => {
-    step++
-    if (step === 1) {
-      return {
-        name: 'read_file',
-        args: { path: 'sum.js' },
-        reasoning: { text: 'Need to read sum.js first.', provider: 'openai', model: 'deepseek-reasoner' },
+  const end = await runAgentLoop(run, {
+    askModel: async () => {
+      step++
+      if (step === 1) {
+        return {
+          name: 'read_file',
+          args: { path: 'sum.js' },
+          reasoning: { text: 'Need to read sum.js first.', provider: 'openai', model: 'deepseek-reasoner' },
+        }
       }
-    }
-    return {
-      answer: 'Verified.',
-      reasoning: { text: 'Sum looks fine.', provider: 'openai', model: 'deepseek-reasoner' },
-    }
-  }, async call => {
-    executedCalls.push(call)
-    return { status: 'ok', text: 'function sum(a,b){return a+b}' }
-  }, { save() {}, trace() {} })
+      return {
+        answer: 'Verified.',
+        reasoning: { text: 'Sum looks fine.', provider: 'openai', model: 'deepseek-reasoner' },
+      }
+    },
+    executeTool: async call => {
+      executedCalls.push(call)
+      return { status: 'ok', text: 'function sum(a,b){return a+b}' }
+    },
+    commitCheckpoint() {},
+    recordTrace() {},
+  })
 
   assert.deepEqual(executedCalls, [{ name: 'read_file', args: { path: 'sum.js' } }])
-  assert.equal(run.turns[0].reasoning?.text, 'Need to read sum.js first.')
+  assert.equal(run.toolHistory[0].reasoning?.text, 'Need to read sum.js first.')
   assert.equal(end.answer, 'Verified.')
   assert.equal(end.reasoning?.text, 'Sum looks fine.')
 })
 
 test('reasoning · context strips across user turns/models, replays same-model when enabled, and prunes reasoning before tool results', () => {
   const small = { ...contextDefaults, window: 4096, outputReserve: 1024, safetyMargin: 256, keepRecentTokens: 1500, summaryTokens: 512 }
-  const turns: Turn[] = [
+  const toolHistory: ToolExecution[] = [
     {
       id: 'run/1',
       call: { name: 'read_file', args: { path: 'a.js' } },
@@ -245,33 +250,33 @@ test('reasoning · context strips across user turns/models, replays same-model w
   ]
 
   // 1. Default (interleavedThinking disabled): never emits reasoning_content.
-  const off = prepareContext({ task: 'Check', memory: '', turns }, tools, 'openai', contextDefaults)
+  const off = fitContextToBudget({ task: 'Check', sharedNote: '', toolHistory }, tools, 'openai', contextDefaults)
   const assistantOff = off.messages.filter(m => m.role === 'assistant')
   assert.equal(assistantOff.every(m => !('reasoning_content' in m)), true)
 
   // 2. Interleaved enabled + matching (provider, model): replays reasoning_content within the turn.
-  const on = prepareContext({ task: 'Check', memory: '', turns }, tools, 'openai', contextDefaults,
+  const on = fitContextToBudget({ task: 'Check', sharedNote: '', toolHistory }, tools, 'openai', contextDefaults,
     { enabled: true, model: 'deepseek-reasoner' })
   const assistantOn = on.messages.filter(m => m.role === 'assistant') as Record<string, unknown>[]
-  assert.equal(assistantOn[0].reasoning_content, turns[0].reasoning!.text)
+  assert.equal(assistantOn[0].reasoning_content, toolHistory[0].reasoning!.text)
   assert.equal(assistantOn[1].reasoning_content, 'short thought')
 
   // 3. Cross-model or cross-provider fallback: foreign reasoning is automatically stripped.
-  const fallbackModel = prepareContext({ task: 'Check', memory: '', turns }, tools, 'openai', contextDefaults,
+  const fallbackModel = fitContextToBudget({ task: 'Check', sharedNote: '', toolHistory }, tools, 'openai', contextDefaults,
     { enabled: true, model: 'gpt-4.1-mini' })
   assert.equal(fallbackModel.messages.filter(m => m.role === 'assistant').every(m => !('reasoning_content' in m)), true)
 
-  const fallbackProvider = prepareContext({ task: 'Check', memory: '', turns }, tools, 'ollama', contextDefaults,
+  const fallbackProvider = fitContextToBudget({ task: 'Check', sharedNote: '', toolHistory }, tools, 'ollama', contextDefaults,
     { enabled: true, model: 'deepseek-reasoner' })
   assert.equal(fallbackProvider.messages.filter(m => m.role === 'assistant').every(m => !('thinking' in m)), true)
 
   // 4. Budget pressure sacrifices older turn reasoning BEFORE pruning tool outputs.
-  const tight = prepareContext({ task: 'Check', memory: '', turns }, tools, 'openai', small,
+  const tight = fitContextToBudget({ task: 'Check', sharedNote: '', toolHistory }, tools, 'openai', small,
     { enabled: true, model: 'deepseek-reasoner' })
   assert.equal(tight.report.reasoningPruned, 1)
   assert.equal(tight.report.pruned, 0)
   const tightAssistants = tight.messages.filter(m => m.role === 'assistant') as Record<string, unknown>[]
   assert.equal('reasoning_content' in tightAssistants[0], false)
   assert.equal(tightAssistants[1].reasoning_content, 'short thought')
-  assert.equal(tight.context.turns[0].result.text, turns[0].result.text)
+  assert.equal(tight.context.toolHistory[0].result.text, toolHistory[0].result.text)
 })

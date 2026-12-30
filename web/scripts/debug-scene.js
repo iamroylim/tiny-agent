@@ -10,18 +10,18 @@ const NODES = [
   ['context', -93, -214, '#9db5ff', '上下文编译'],
   ['model', 93, -214, '#ac99ff', '模型网关'],
   ['llm', 279, -214, '#e3a8fd', 'LLM · 模型端点'],
-  ['control', -279, 0, '#a1c6e6', 'Control'],
+  ['api', -279, 0, '#a1c6e6', 'API Server'],
   ['worker', -93, 0, '#76a6ff', 'Worker · Runtime'],
   ['guard', 93, 0, '#ffc158', '循环保护'],
   ['tools', 279, 0, '#73d7fa', '工具与权限'],
   ['redis', -279, 214, '#ff8074', 'Redis'],
   ['pg', -93, 214, '#48c7f5', 'PG · 账本'],
   ['objects', 93, 214, '#51ddb2', '对象存储'],
-  ['sandbox', 279, 214, '#35d8c8', '沙箱 · envd'],
+  ['sandbox', 279, 214, '#35d8c8', '沙箱 · 工具进程'],
 ]
 const BASE_EDGES = [
   ['memory', 'context'], ['context', 'worker'], ['context', 'model'], ['model', 'llm'],
-  ['model', 'guard'], ['control', 'pg'], ['control', 'redis'], ['worker', 'guard'],
+  ['model', 'guard'], ['api', 'pg'], ['api', 'redis'], ['worker', 'guard'],
   ['worker', 'pg'], ['worker', 'objects'], ['guard', 'tools'], ['tools', 'sandbox'],
   ['worker', 'redis'],
 ]
@@ -116,7 +116,7 @@ function sculpture(id, color) {
       box(8, 2, 1, '#b2ffed', 23, -8, 18, .6)
       box(10, 2, 1, '#b2ffed', 20, 5, 18)
       break
-    case 'control':
+    case 'api':
     case 'objects':
       box(39, 26, 36, color, 22)
       box(43, 6, 40, '#9ef6dc', 37)

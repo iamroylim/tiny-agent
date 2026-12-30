@@ -4,7 +4,7 @@ import { accessSync, constants, statSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
 import { runProcess } from './process.ts'
-import { sourceLimit, streamLimit, validText } from './workspace.ts'
+import { sourceLimit, streamLimit, validText } from './shell-workspace.ts'
 
 const helper = '/usr/local/libexec/tiny-agent-firecracker-control'
 const jailBase = '/srv/tinyfc'

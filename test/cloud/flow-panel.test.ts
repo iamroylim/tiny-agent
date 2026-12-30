@@ -75,15 +75,15 @@ const id = '00000000-0000-4000-8000-000000000123'
 const path = '/runs/'+id
 const timestamp = '2026-12-28T02:00:00.000Z'
 const malicious = '<img src=x onerror=boom()>'
-const lease = {epoch:2,worker:malicious,outcome:'running',started_at:timestamp,ended_at:null}
+const lease = { lease_version: 2, worker: malicious, outcome: 'running', started_at: timestamp, ended_at: null }
 const data = {
-  run:{id,model:'test-model',task:'say hello',status:'running',epoch:2}, observedAt:timestamp, database:'pglite',
-  dispatches:[{step:1,context:'pg',outcome:'call',cached:0,reasoning:0},{step:2,context:'object',outcome:'answer',cached:98,reasoning:34}],
-  messages:[{role:'user',text:'submitted '+malicious}],
-  worker:{current:lease,leaseUntil:timestamp,attempts:[lease,{...lease,epoch:1,outcome:'expired'}]},
-  sandbox:{id:'sandbox-1',epoch:2,boundAt:timestamp,closedAt:null,status:'bound'},
-  storage:{backend:'local',pointers:{active:'state/current',base:null,session:null},status:'read',checkedAt:timestamp},
-  events:[], truncated:{attempts:false},
+  run: { id, model: 'test-model', task: 'say hello', status: 'running', leaseVersion: 2 }, observedAt: timestamp, database: 'pglite',
+  steps: [{ step: 1, context: 'pg', outcome: 'call', cached: 0, reasoning: 0 }, { step: 2, context: 'object', outcome: 'answer', cached: 98, reasoning: 34 }],
+  messages: [{ role: 'user', text: 'submitted ' + malicious }],
+  worker: { current: lease, leaseExpiresAt: timestamp, leases: [lease, { ...lease, lease_version: 1, outcome: 'expired' }] },
+  sandbox: { id: 'sandbox-1', leaseVersion: 2, boundAt: timestamp, closedAt: null, status: 'bound' },
+  storage: { backend: 'local', pointers: { active: 'checkpoints/current', base: null, session: null }, status: 'read', checkedAt: timestamp },
+  events: [], truncated: { leases: false },
 }
 
 test('flow keeps seven ordered tabs, separates message sources and polls once after tab changes',async t=>{
@@ -136,7 +136,7 @@ test('flow keeps seven ordered tabs, separates message sources and polls once af
 
     buttons[1].onclick!()
     assert.match(detail.slot('worker').innerHTML,/租约截止/)
-    assert.match(detail.slot('worker').innerHTML,/第 1 次领取/)
+    assert.match(detail.slot('worker').innerHTML, /lease v1/)
     assert.doesNotMatch(detail.slot('worker').innerHTML,/<img/)
     buttons[2].onclick!()
     await setImmediate()
@@ -144,7 +144,7 @@ test('flow keeps seven ordered tabs, separates message sources and polls once af
     buttons[5].onclick!()
     await setImmediate()
     assert.match(detail.firstChild.innerHTML,/本地文件系统/)
-    assert.match(detail.firstChild.innerHTML,/state\/current/)
+    assert.match(detail.firstChild.innerHTML, /checkpoints\/current/)
     buttons[0].onclick!()
     assert.equal(detail.slot('step').value,'1')
     assert.equal(hashes.at(-1),'#flow/'+id+'/messages')
@@ -166,8 +166,8 @@ test('old context links open the Window using PG budgets without requesting the 
   t.mock.timers.enable({apis:['setTimeout']})
   Object.assign(globalThis,{document:{activeElement:null,createElement:()=>new Element()}})
   const view = new Element()
-  const stat = {step:2,outcome:'answer',input_tokens:120,output_tokens:0,
-    context_report:{window:8192,before:6000,after:2000,limit:5500,trigger:4900,triggerPercent:90,strategy:'summary'}}
+  const stat = { step: 2, outcome: 'answer', input_tokens: 120, output_tokens: 0,
+    budget_report: { window: 8192, before: 6000, after: 2000, limit: 5500, trigger: 4900, triggerPercent: 90, strategy: 'summary' } }
   const calls: string[] = []
   try {
     await flowPanel(view,async (url:string)=>{

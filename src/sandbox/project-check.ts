@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 import { bwrapAvailable, runBwrapExec } from './bwrap.ts'
 import { runSeatbeltExec, seatbeltAvailable } from './seatbelt.ts'
-import { freshProjectWorkspace, type WorkspaceFiles } from './workspace.ts'
+import { freshProjectWorkspace, type WorkspaceFiles } from './shell-workspace.ts'
 
 export type ProjectCheckKind = 'test' | 'typecheck' | 'syntax'
 export type ProjectCheckSandbox = 'seatbelt+node-permission' | 'bwrap+node-permission'

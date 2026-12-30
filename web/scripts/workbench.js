@@ -54,10 +54,10 @@ export function workspaceStart(clear = false) {
 }
 export async function workspaceRun(view,api) {
   const {run,path} = view
-  if (run.mode !== 'agent') { $('workspace').hidden=true; return }
+  if (run.workspaceMode !== 'project') { $('workspace').hidden = true; return }
   const active = run.session?.active === run.id
   const head = run.session && !active ? '?head=1' : ''
-  const key = [run.id,run.turns.length,run.status,run.session?.revision].join('/')
+  const key = [run.id, (run.toolHistory ?? []).length, run.status, run.session?.revision].join('/')
   if (key === version) return
   version = key
   const request = ++generation

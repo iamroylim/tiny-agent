@@ -1,19 +1,21 @@
 import { gunzipSync } from 'node:zlib'
 import { isFilePath } from '../domains/project/path.js'
-import type { Job } from '../infra/db.ts'
-import { effectiveSettings } from '../control/settings.ts'
+import type { RunRow } from '../infra/db.ts'
+import { effectiveSettings } from '../infra/settings.ts'
 import { builtInSkills } from '../domains/project/guidance.ts'
-import { fixture } from '../llm/model.ts'
-import type { Services } from '../worker/runner.ts'
+import { sampleFiles } from '../llm/model.ts'
+import type { StorageClients } from '../infra/bootstrap.ts'
+import type { SessionBase } from '../infra/sessions.ts'
 
 // GET parameters: kind=pg|objects|sandbox, offset (default 0), limit (default 10, max 25).
-// pg: table=tiny_runs (default) or one of pgTables.
-// objects: key selects a registered Run object. rows always contains the registry page.
-// sandbox: view=files (default)|attempts|tools. path selects a workspace file, fileOffset pages its text.
+// pg: table=runs (default) or one of pgTables.
+// objects: objectPath selects a registered Run object. rows always contains the registry page.
+// sandbox: view=files (default)|leases|tools. path selects a workspace file, fileOffset pages its text.
 // Empty lists use rows: []; nextOffset is null on the last page. Invalid queries and unknown Runs return null.
 export const pgTables = [
-  'tiny_runs', 'tiny_sessions', 'tiny_events', 'tiny_dispatches', 'tiny_attempts', 'tiny_child_runs',
-  'tiny_spans', 'tiny_objects', 'tiny_scores', 'tiny_project_prompts', 'tiny_knowledge_docs', 'tiny_memory_evidence', 'tiny_debug_frames', 'tiny_debug_controls',
+  'runs', 'sessions', 'run_events', 'model_calls', 'run_leases', 'child_runs',
+  'trace_spans', 'stored_objects', 'trace_scores', 'project_prompts', 'knowledge_docs', 'memory_evidence',
+  'debug_frames', 'debug_controls',
 ] as const
 
 type Row = Record<string, unknown>
@@ -23,55 +25,53 @@ type WorkspaceSource = 'checkpoint' | 'initial' | 'none'
 export type Inspection =
   | (Page & { kind: 'pg', table: typeof pgTables[number], tables: typeof pgTables })
   | (Page & { kind: 'objects', backend: 'local' | 's3' | 'oss',
-      object: { key: string, status: ReadStatus, value: unknown, truncated: boolean } | null })
-  | (Page & { kind: 'sandbox', view: 'files' | 'attempts' | 'tools', source: WorkspaceSource,
+      object: { objectPath: string, status: ReadStatus, value: unknown, truncated: boolean } | null })
+  | (Page & { kind: 'sandbox', view: 'files' | 'leases' | 'tools', source: WorkspaceSource,
       status: ReadStatus, pending: unknown,
       file: { path: string, status: ReadStatus | 'redacted', text: string | null,
         nextOffset: number | null, truncated: boolean } | null })
 
 const uuidPattern = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 const uuid = new RegExp('^' + uuidPattern + '$', 'i')
-const objectPattern = '(context-)?' + uuidPattern + '[.]json[.]gz'
-const objectKey = new RegExp('^state/(' + uuidPattern + ')/(0|[1-9][0-9]{0,9})/' + objectPattern + '$')
+const objectPattern = new RegExp('^(checkpoints|model-inputs)/(' + uuidPattern + ')/(0|[1-9][0-9]{0,9})/(' + uuidPattern + ')[.]json[.]gz$')
 const hidden = '[已隐藏]'
 const maxContext = 32 * 1024 * 1024
-const maxSnapshot = 16 * 1024 * 1024
+const maxCheckpoint = 16 * 1024 * 1024
 const maxInlineContext = 32 * 1024
 const filePageSize = 16 * 1024
 
-type RunRef = {
-  id: string, inbox_key: string, snapshot: string | null, steps: number, mode: string | null
-  session_id: string | null, parent_run_id: string | null, parent_snapshot: string | null
-  base: { key?: string, headId?: string, initial?: string, initialFiles?: unknown } | null
+type RunRef = Pick<RunRow, 'id' | 'idempotency_key' | 'checkpoint_path' | 'steps_used' | 'parent_run_id'> & {
+  parent_checkpoint_path: string | null
+  base: SessionBase | null
 }
 
-const attempts = 'SELECT * FROM tiny_attempts WHERE run_id=$1 ORDER BY epoch DESC'
-const toolSpans = "SELECT * FROM tiny_spans WHERE trace_id=$1 AND kind='tool' ORDER BY started_at,id"
+const leases = 'SELECT * FROM run_leases WHERE run_id=$1 ORDER BY lease_version DESC'
+const toolSpans = "SELECT * FROM trace_spans WHERE trace_id=$1 AND kind='tool' ORDER BY started_at,id"
 const tables: Record<typeof pgTables[number], string> = {
-  tiny_runs: 'SELECT * FROM tiny_runs WHERE id=$1',
-  tiny_sessions: 'SELECT s.* FROM tiny_sessions s JOIN tiny_runs r ON r.session_id=s.id WHERE r.id=$1',
-  tiny_events: 'SELECT * FROM tiny_events WHERE run_id=$1 ORDER BY seq DESC',
-  tiny_debug_frames: 'SELECT * FROM tiny_debug_frames WHERE run_id=$1 ORDER BY seq DESC',
-  tiny_debug_controls: 'SELECT * FROM tiny_debug_controls WHERE run_id=$1',
-  tiny_dispatches: 'SELECT * FROM tiny_dispatches WHERE run_id=$1 ORDER BY step DESC',
-  tiny_attempts: attempts,
-  tiny_child_runs: 'SELECT * FROM tiny_child_runs WHERE run_id=$1 ORDER BY call_id, child_id',
-  tiny_spans: 'SELECT * FROM tiny_spans WHERE trace_id=$1 ORDER BY started_at,id',
-  tiny_objects: 'SELECT * FROM tiny_objects WHERE run_id=$1 ORDER BY created_at DESC,key',
-  tiny_scores: 'SELECT * FROM tiny_scores WHERE trace_id=$1 ORDER BY name',
-  tiny_project_prompts: `SELECT p.* FROM tiny_project_prompts p JOIN tiny_runs r
-    ON r.context #> '{prompt,version}' = to_jsonb(p.version) WHERE r.id=$1`,
-  tiny_knowledge_docs: `SELECT d.* FROM tiny_knowledge_docs d WHERE
-    EXISTS (SELECT 1 FROM tiny_memory_evidence e WHERE e.run_id=$1 AND e.doc_id=d.id)
-    OR EXISTS (SELECT 1 FROM tiny_runs r WHERE r.id=$1 AND r.context->'docs' @> jsonb_build_array(jsonb_build_object('id',d.id)))
+  runs: 'SELECT * FROM runs WHERE id=$1',
+  sessions: 'SELECT s.* FROM sessions s JOIN runs r ON r.session_id=s.id WHERE r.id=$1',
+  run_events: 'SELECT * FROM run_events WHERE run_id=$1 ORDER BY seq DESC',
+  debug_frames: 'SELECT * FROM debug_frames WHERE run_id=$1 ORDER BY seq DESC',
+  debug_controls: 'SELECT * FROM debug_controls WHERE run_id=$1',
+  model_calls: 'SELECT * FROM model_calls WHERE run_id=$1 ORDER BY step DESC',
+  run_leases: leases,
+  child_runs: 'SELECT * FROM child_runs WHERE run_id=$1 ORDER BY call_id, child_id',
+  trace_spans: 'SELECT * FROM trace_spans WHERE trace_id=$1 ORDER BY started_at,id',
+  stored_objects: 'SELECT * FROM stored_objects WHERE run_id=$1 ORDER BY created_at DESC,object_path',
+  trace_scores: 'SELECT * FROM trace_scores WHERE trace_id=$1 ORDER BY name',
+  project_prompts: `SELECT p.* FROM project_prompts p JOIN runs r
+    ON r.frozen_inputs #> '{prompt,version}' = to_jsonb(p.version) WHERE r.id=$1`,
+  knowledge_docs: `SELECT d.* FROM knowledge_docs d WHERE
+    EXISTS (SELECT 1 FROM memory_evidence e WHERE e.run_id=$1 AND e.doc_id=d.id)
+    OR EXISTS (SELECT 1 FROM runs r WHERE r.id=$1 AND r.frozen_inputs->'retrievedDocs' @> jsonb_build_array(jsonb_build_object('id',d.id)))
     ORDER BY d.id`,
-  tiny_memory_evidence: 'SELECT * FROM tiny_memory_evidence WHERE run_id=$1 ORDER BY doc_id,span_id',
+  memory_evidence: 'SELECT * FROM memory_evidence WHERE run_id=$1 ORDER BY doc_id,span_id',
 }
 
-const registry = `SELECT o.*, o.key IS NOT DISTINCT FROM r.snapshot AS active
-  FROM tiny_objects o JOIN tiny_runs r ON r.id=o.run_id
-  WHERE r.id=$1 AND o.key ~ ('^state/'||r.id::text||'/'||o.epoch::text||'/'||'${objectPattern}$')
-  ORDER BY active DESC,o.created_at DESC,o.key`
+const registry = `SELECT o.*, o.object_path IS NOT DISTINCT FROM r.checkpoint_path AS active
+  FROM stored_objects o JOIN runs r ON r.id=o.run_id
+  WHERE r.id=$1 AND o.object_path ~ ('^(checkpoints|model-inputs)/'||r.id::text||'/'||o.lease_version::text||'/${uuidPattern}[.]json[.]gz$')
+  ORDER BY active DESC,o.created_at DESC,o.object_path`
 
 function record(value: unknown): Row | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Row : undefined
@@ -81,7 +81,7 @@ function secretKey(key: string, value: unknown) {
   const name = key.toLowerCase().replace(/[^a-z0-9]/g, '')
   if (name === 'tokenizer' && /^(?:o200k_base|cl100k_base|utf8)$/.test(String(value))) return false
   if (typeof value === 'number' && /^(?:token(?:count|limit)|(?:max|total|estimated|actual|cached|uncached|reasoning|input|output|prompt|completion|summary|history|tool|system|context|retrieval|budget|message|check|response|request|cache|schema|keeprecent)*tokens(?:used|count|limit|before|after)?)$/.test(name)) return false
-  return /(?:authorization|password|passwd|passphrase|privatekey|secret|apikey|accesskey|sshkey|credential|signature|token|cookie|idempotency|inboxkey|connectionstring|endpoint|dsn|webhook|clientkey|sessionkey|socketpath|hostpath|sandbox(?:key|auth|url|addr)|envd(?:key|auth|url|addr))/.test(name)
+  return /(?:authorization|password|passwd|passphrase|privatekey|secret|apikey|accesskey|sshkey|credential|signature|token|cookie|idempotency|inboxkey|connectionstring|endpoint|dsn|webhook|clientkey|sessionkey|socketpath|hostpath|(?:sandbox|toolprocess|envd)(?:key|auth|url|addr))/.test(name)
     || /^(?:auth|env|headers|url|uri|host|hostname|address|baseurl|databaseurl|redisurl|pgurl|bucket|socket|authkey)$/.test(name)
 }
 
@@ -96,8 +96,8 @@ function workspacePath(path: string) {
     && path.split('/').every(part => part && part !== '.' && part !== '..')
 }
 
-function cleanText(text: string, inbox: string) {
-  if (inbox && (inbox.length >= 8 || text === inbox)) text = text.replaceAll(inbox, hidden)
+function cleanText(text: string, idempotencyKey: string) {
+  if (idempotencyKey && (idempotencyKey.length >= 8 || text === idempotencyKey)) text = text.replaceAll(idempotencyKey, hidden)
   return text.toWellFormed()
     .replace(/-----BEGIN [^\r\n-]*(?:PRIVATE KEY|OPENSSH KEY)-----[\s\S]*?(?:-----END [^\r\n-]*KEY-----|$)/gi, hidden)
     .replace(/\b[a-z][a-z\d+.-]*:\/\/[^\s"'<>\x60\\]+/gi, hidden)
@@ -121,7 +121,7 @@ function decode(bytes: Uint8Array, limit: number): { status: ReadStatus, value: 
   }
 }
 
-export function sanitizer(inbox: string, size: number, stringLimit = 12_000) {
+export function sanitizer(idempotencyKey: string, size: number, stringLimit = 12_000) {
   let truncated = false
   let remaining = size
   let edits = 0
@@ -150,7 +150,7 @@ export function sanitizer(inbox: string, size: number, stringLimit = 12_000) {
       const text = value as string
       const safe = structured ? text
         : /\\["'](?:[\w-]*(?:secret|token|password|key|authorization|credential|cookie)[\w-]*)\\["']\s*[:=]/i.test(text)
-        ? hidden : cleanText(text, inbox)
+        ? hidden : cleanText(text, idempotencyKey)
       if (safe !== text) edits++
       const limit = Math.min(remaining, stringLimit)
       if (safe.length > limit) {
@@ -186,7 +186,7 @@ export function sanitizer(inbox: string, size: number, stringLimit = 12_000) {
         break
       }
       remaining -= key.length + 8
-      const name = cleanText(key, inbox)
+      const name = cleanText(key, idempotencyKey)
       if ((fileMap || /[./]/.test(name)) && privatePath(name)) {
         edits++
         entries.push([hidden, hidden])
@@ -196,7 +196,7 @@ export function sanitizer(inbox: string, size: number, stringLimit = 12_000) {
         edits++
         entries.push([name, hidden])
       } else {
-        entries.push([name, walk(item, depth + 1, /^(?:files|initialFiles|project_files)$/.test(key))])
+        entries.push([name, walk(item, depth + 1, /^(?:files|initialFiles|initial_files)$/.test(key))])
       }
     }
     return Object.fromEntries(entries)
@@ -211,10 +211,10 @@ function count(input: string | null, fallback: number, min: number, max: number)
   if (value >= min && value <= max) return value
 }
 
-function page(rows: Row[], offset: number, limit: number, inbox: string): Page {
+function page(rows: Row[], offset: number, limit: number, idempotencyKey: string): Page {
   let truncated = false
   const visible = rows.slice(0, limit).map(row => {
-    const safe = sanitizer(inbox, 16_000)
+    const safe = sanitizer(idempotencyKey, 16_000)
     const value = safe.walk(row) as Row
     truncated ||= safe.truncated
     return value
@@ -222,9 +222,9 @@ function page(rows: Row[], offset: number, limit: number, inbox: string): Page {
   return { rows: visible, offset, nextOffset: rows.length > limit ? offset + limit : null, truncated }
 }
 
-async function readObject(objects: Services['objects'], key: string) {
+async function readObject(objectStore: StorageClients['objectStore'], objectPath: string) {
   try {
-    return decode(await objects.get(key), objectKey.exec(key)?.[3] ? maxContext : maxSnapshot)
+    return decode(await objectStore.get(objectPath), objectPath.startsWith('model-inputs/') ? maxContext : maxCheckpoint)
   } catch (error) {
     const issue = error as { code?: string, name?: string, status?: number, $metadata?: { httpStatusCode?: number } }
     const missing = ['ENOENT', 'NoSuchKey', 'NotFound', 'NoSuchObject'].some(code => code === issue?.code || code === issue?.name)
@@ -233,47 +233,47 @@ async function readObject(objects: Services['objects'], key: string) {
   }
 }
 
-async function registered(db: Services['db'], id: string, key: string) {
-  const match = objectKey.exec(key)
-  if (match?.[1] !== id) return false
-  const { rowCount } = await db.query('SELECT 1 FROM tiny_objects WHERE run_id=$1 AND key=$2 AND epoch::text=$3',
-    [id, key, match[2]])
+async function registered(db: StorageClients['db'], id: string, objectPath: string) {
+  const match = objectPattern.exec(objectPath)
+  if (match?.[2] !== id) return false
+  const { rowCount } = await db.query('SELECT 1 FROM stored_objects WHERE run_id=$1 AND object_path=$2 AND lease_version::text=$3',
+    [id, objectPath, match[3]])
   return !!rowCount
 }
 
-async function snapshot(services: Services, id: string, key: string, valid: (run: Row) => boolean) {
-  const absent = { status: 'missing', state: undefined } as const
-  if (objectKey.exec(key)?.[3] || !await registered(services.db, id, key)) return absent
-  const { value, status } = await readObject(services.objects, key)
-  if (status !== 'read') return { status, state: undefined }
-  const state = record(value)
-  const run = record(state?.run)
-  if (!state || run?.id !== id || !valid(run)) return { status: 'invalid' as const, state: undefined }
-  return { status, state }
+async function inspectCheckpoint(storage: StorageClients, id: string, objectPath: string, valid: (loopState: Row) => boolean) {
+  const absent = { status: 'missing', checkpoint: undefined } as const
+  if (!objectPath.startsWith('checkpoints/') || !await registered(storage.db, id, objectPath)) return absent
+  const { value, status } = await readObject(storage.objectStore, objectPath)
+  if (status !== 'read') return { status, checkpoint: undefined }
+  const checkpoint = record(value)
+  const loopState = record(checkpoint?.loopState)
+  if (!checkpoint || loopState?.id !== id || !valid(loopState)) return { status: 'invalid' as const, checkpoint: undefined }
+  return { status, checkpoint }
 }
 
-async function workspace(services: Services, run: RunRef) {
-  if (run.snapshot !== null) {
-    return { source: 'checkpoint' as const, ...await snapshot(services, run.id, run.snapshot, data => data.steps === run.steps) }
+async function workspace(storage: StorageClients, run: RunRef) {
+  if (run.checkpoint_path !== null) {
+    return { source: 'checkpoint' as const,
+      ...await inspectCheckpoint(storage, run.id, run.checkpoint_path, state => state.stepsUsed === run.steps_used) }
   }
-  if (run.parent_run_id !== null || run.base?.key !== undefined) {
-    const key = run.base?.key
-    if (!key || run.base?.headId !== run.parent_run_id || key !== run.parent_snapshot || !run.parent_run_id) {
-      return { source: 'initial' as const, status: 'missing' as const, state: undefined }
+  if (run.parent_run_id !== null || run.base?.checkpointPath !== undefined) {
+    const path = run.base?.checkpointPath
+    if (!path || run.base?.headRunId !== run.parent_run_id || path !== run.parent_checkpoint_path || !run.parent_run_id) {
+      return { source: 'initial' as const, status: 'missing' as const, checkpoint: undefined }
     }
     return { source: 'initial' as const,
-      ...await snapshot(services, run.parent_run_id, key, data => record(data.end)?.reason === 'done') }
+      ...await inspectCheckpoint(storage, run.parent_run_id, path, state => record(state.stopResult)?.reason === 'done') }
   }
-  const agent = run.mode === 'agent'
   return { source: 'initial' as const, status: 'read' as const,
-    state: agent ? { files: run.base?.initialFiles ?? {} } : { source: run.base?.initial ?? fixture } }
+    checkpoint: { files: run.base?.initialFiles ?? sampleFiles } }
 }
 
-function fileView(path: string, text: unknown, offset: number, inbox: string) {
+function fileView(path: string, text: unknown, offset: number, idempotencyKey: string) {
   if (typeof text !== 'string') return { path, status: 'missing', text: null, nextOffset: null, truncated: false } as const
-  const safe = sanitizer(inbox, maxSnapshot, maxSnapshot)
+  const safe = sanitizer(idempotencyKey, maxCheckpoint, maxCheckpoint)
   // JSON files use the same structural redaction as database and object fields.
-  let redacted = cleanText(text, inbox)
+  let redacted = cleanText(text, idempotencyKey)
   if (/^\s*[[{]/.test(text)) {
     try {
       const masked = safe.walk(JSON.parse(text))
@@ -287,42 +287,42 @@ function fileView(path: string, text: unknown, offset: number, inbox: string) {
     nextOffset, truncated: nextOffset !== null || safe.truncated }
 }
 
-export async function inspectRun(services: Services, id: string, params: URLSearchParams): Promise<Inspection | null> {
+export async function inspectRun(storage: StorageClients, id: string, params: URLSearchParams): Promise<Inspection | null> {
   const kind = params.get('kind')
   if (!uuid.test(id) || kind !== 'pg' && kind !== 'objects' && kind !== 'sandbox') return null
-  const extras = kind === 'pg' ? ['table'] : kind === 'objects' ? ['key'] : ['view', 'path', 'fileOffset']
+  const extras = kind === 'pg' ? ['table'] : kind === 'objects' ? ['objectPath'] : ['view', 'path', 'fileOffset']
   for (const key of params.keys()) {
     if (!['kind', 'offset', 'limit', ...extras].includes(key) || params.getAll(key).length !== 1) return null
   }
   const offset = count(params.get('offset'), 0, 0, 100_000)
   const limit = count(params.get('limit'), 10, 1, 25)
-  const fileOffset = count(params.get('fileOffset'), 0, 0, maxSnapshot)
+  const fileOffset = count(params.get('fileOffset'), 0, 0, maxCheckpoint)
   if (offset === undefined || limit === undefined || fileOffset === undefined) return null
-  const table = pgTables.find(table => table === (params.get('table') ?? 'tiny_runs'))
+  const table = pgTables.find(table => table === (params.get('table') ?? 'runs'))
   const view = params.get('view') ?? 'files'
-  const key = params.get('key')
+  const objectPath = params.get('objectPath')
   const path = params.get('path')
-  if (kind === 'pg' && !table || !['attempts', 'tools', 'files'].includes(view)
-    || key !== null && (key.length > 120 || objectKey.exec(key)?.[1] !== id.toLowerCase())
+  if (kind === 'pg' && !table || !['leases', 'tools', 'files'].includes(view)
+    || objectPath !== null && (objectPath.length > 120 || objectPattern.exec(objectPath)?.[2] !== id.toLowerCase())
     || path !== null && (view !== 'files' || !workspacePath(path))
     || params.has('fileOffset') && path === null) return null
 
-  const { db, objects, backend } = services
-  const { rows: [run] } = await db.query<RunRef>(`SELECT r.id,r.inbox_key,r.snapshot,r.steps,r.session_id,r.parent_run_id,
-    r.context->>'mode' AS mode,r.context->'base' AS base,p.snapshot AS parent_snapshot FROM tiny_runs r
-    LEFT JOIN tiny_runs p ON p.id=r.parent_run_id AND p.session_id=r.session_id AND p.status='done'
+  const { db, objectStore } = storage
+  const { rows: [run] } = await db.query<RunRef>(`SELECT r.id,r.idempotency_key,r.checkpoint_path,r.steps_used,r.parent_run_id,
+    r.frozen_inputs->'base' AS base,p.checkpoint_path AS parent_checkpoint_path FROM runs r
+    LEFT JOIN runs p ON p.id=r.parent_run_id AND p.session_id=r.session_id AND p.status='done'
     WHERE r.id=$1`, [id])
   if (!run) return null
   const loadRows = async (sql: string) =>
     (await db.query<Row>(sql + ' LIMIT $2 OFFSET $3', [run.id, limit + 1, offset])).rows
-  const present = (rows: Row[]) => page(rows, offset, limit, run.inbox_key)
+  const present = (rows: Row[]) => page(rows, offset, limit, run.idempotency_key)
 
   if (kind === 'pg' && table) {
     const rows = await loadRows(tables[table])
-    if (table === 'tiny_dispatches') {
+    if (table === 'model_calls') {
       for (const row of rows.slice(0, limit)) {
-        if (Buffer.isBuffer(row.context_payload)) {
-          row.context_payload = { bytes: row.context_payload.byteLength, ...decode(row.context_payload, maxInlineContext) }
+        if (Buffer.isBuffer(row.model_input_gzip)) {
+          row.model_input_gzip = { bytes: row.model_input_gzip.byteLength, ...decode(row.model_input_gzip, maxInlineContext) }
         }
       }
     }
@@ -331,70 +331,70 @@ export async function inspectRun(services: Services, id: string, params: URLSear
 
   if (kind === 'objects') {
     let object = null
-    if (key !== null) {
-      if (!await registered(db, run.id, key)) return null
-      const result = await readObject(objects, key)
+    if (objectPath !== null) {
+      if (!await registered(db, run.id, objectPath)) return null
+      const result = await readObject(objectStore, objectPath)
       const data = record(result.value)
-      const valid = objectKey.exec(key)?.[3]
+      const valid = objectPath.startsWith('model-inputs/')
         ? Array.isArray(data?.messages) && Array.isArray(data?.tools)
-        : record(data?.run)?.id === run.id
+        : record(data?.loopState)?.id === run.id
       const status = result.status === 'read' && !valid ? 'invalid' : result.status
-      const safe = sanitizer(run.inbox_key, 48_000)
-      object = { key, status, value: status === 'read' ? safe.walk(result.value) : null, truncated: safe.truncated }
+      const safe = sanitizer(run.idempotency_key, 48_000)
+      object = { objectPath, status, value: status === 'read' ? safe.walk(result.value) : null, truncated: safe.truncated }
     }
-    return { kind, backend: backend === 'oss' ? 'oss' : backend === 'cloud' || backend === 's3' ? 's3' : 'local',
-      ...present(await loadRows(registry)), object }
+    return { kind, backend: storage.storageBackend, ...present(await loadRows(registry)), object }
   }
 
-  if (view === 'attempts') {
+  if (view === 'leases') {
     return { kind: 'sandbox', view, source: 'none', status: 'read', pending: null, file: null,
-      ...present(await loadRows(attempts)) }
+      ...present(await loadRows(leases)) }
   }
 
-  const { source, status, state } = await workspace(services, run)
+  const { source, status, checkpoint } = await workspace(storage, run)
   if (view === 'tools') {
-    const current = source === 'checkpoint' ? record(state?.run) : undefined
-    const turns = Array.isArray(current?.turns) ? current.turns : []
+    const loopState = source === 'checkpoint' ? record(checkpoint?.loopState) : undefined
+    const toolHistory = Array.isArray(loopState?.toolHistory) ? loopState.toolHistory : []
     const rows = await loadRows(toolSpans)
     for (const row of rows.slice(0, limit)) {
-      const step = typeof row.id === 'string' && /^a\d+\/t(\d+)$/.exec(row.id)
-      const turn = step && turns.find(turn => record(turn)?.id === run.id + '/' + step[1])
-      row.receipt = turn && record(record(turn)?.call)?.name === row.name ? turn : null
+      const step = typeof row.id === 'string' && /^lease-\d+\/t(\d+)$/.exec(row.id)
+      const execution = step && toolHistory.find(entry => record(entry)?.id === run.id + '/' + step[1])
+      row.receipt = execution && record(record(execution)?.call)?.name === row.name ? execution : null
     }
-    const safe = sanitizer(run.inbox_key, 16_000)
-    const pending = current?.pending === undefined ? null : safe.walk(current.pending)
+    const safe = sanitizer(run.idempotency_key, 16_000)
+    const pending = safe.walk(loopState?.pendingToolCall ?? null)
     const result = present(rows)
     return { kind: 'sandbox', view, source, status, pending, file: null, ...result,
       truncated: result.truncated || safe.truncated }
   }
 
-  const files = run.mode === 'personal' ? {} : run.mode === 'agent' ? record(state?.files)
-    : typeof state?.source === 'string' ? { 'sum.js': state.source } : undefined
+  const files = record(checkpoint?.files)
   const safeStatus = status === 'read' && !files ? 'invalid' : status
   const paths = Object.keys(files ?? {}).sort().filter(workspacePath)
-  const isPrivate = (path: string) => privatePath(path) || cleanText(path, run.inbox_key) !== path
+  const isPrivate = (path: string) => privatePath(path) || cleanText(path, run.idempotency_key) !== path
   const rows = paths.slice(offset, offset + limit + 1).map(path => isPrivate(path)
     ? { path: hidden, status: 'redacted' } : { path, status: 'read' })
   const file = path === null ? null : isPrivate(path)
     ? { path: hidden, status: 'redacted' as const, text: null, nextOffset: null, truncated: false }
-    : files && Object.hasOwn(files, path) ? fileView(path, files[path], fileOffset, run.inbox_key)
+    : files && Object.hasOwn(files, path) ? fileView(path, files[path], fileOffset, run.idempotency_key)
     : { path, status: safeStatus === 'read' ? 'missing' as const : safeStatus,
       text: null, nextOffset: null, truncated: false }
   return { kind: 'sandbox', view: 'files', source, status: safeStatus, pending: null, file, ...present(rows) }
 }
 
-export async function inspectGuidance(services: Services, job: Job & { inbox_key:string }) {
-  const settings=effectiveSettings(job.context)
-  const safe=sanitizer(job.inbox_key,180_000,16_384)
-  const checkpoint=job.snapshot ? await snapshot(services, job.id, job.snapshot, run=>run.steps===job.steps) : null
-  const run=record(checkpoint?.state?.run)
-  const turns=Array.isArray(run?.turns) ? run.turns : []
-  const value=safe.walk({
-    project:run?.projectGuidance ?? null,
-    note:job.memory, documents:job.context.docs ?? [],
-    enabled:settings.enabledTools.includes('load_skill'), ask:settings.askTools.includes('load_skill'),
-    calls:turns.filter(turn=>record(record(turn)?.call)?.name==='load_skill'),
+export async function inspectGuidance(storage: StorageClients, run: RunRow) {
+  const settings = effectiveSettings(run.frozen_inputs)
+  const safe = sanitizer(run.idempotency_key, 180_000, 16_384)
+  const result = run.checkpoint_path
+    ? await inspectCheckpoint(storage, run.id, run.checkpoint_path, state => state.stepsUsed === run.steps_used)
+    : null
+  const loopState = record(result?.checkpoint?.loopState)
+  const toolHistory = Array.isArray(loopState?.toolHistory) ? loopState.toolHistory : []
+  const value = safe.walk({
+    project: loopState?.projectGuidance ?? null,
+    note: run.shared_note, documents: run.frozen_inputs.retrievedDocs ?? [],
+    enabled: settings.enabledTools.includes('load_skill'), ask: settings.askTools.includes('load_skill'),
+    calls: toolHistory.filter(entry => record(record(entry)?.call)?.name === 'load_skill'),
     builtInSkills,
   })
-  return {kind:'guidance',status:checkpoint?.status ?? 'absent',value,truncated:safe.truncated}
+  return { kind: 'guidance', status: result?.status ?? 'absent', value, truncated: safe.truncated }
 }

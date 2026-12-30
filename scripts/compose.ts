@@ -2,9 +2,9 @@ import { randomBytes } from 'node:crypto'
 import { linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { compose } from '../infra/cloud/compose.ts'
+import { compose } from '../infra/docker/compose.ts'
 
-function labSecret() {
+function dockerSecret() {
   const state = join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'tiny-agent', 'compose')
   mkdirSync(state, { recursive: true, mode: 0o700 })
   const path = join(state, 's3-secret')
@@ -40,9 +40,9 @@ const modes = new Map([
 const args = modes.get(process.argv[2] ?? 'up')
 if (!args) throw new Error('Choose up, status, down, redis-off or redis-on.')
 try {
-  const port = process.env.TINY_LAB_PORT ?? '4317'
-  if (!/^\d{1,5}$/.test(port) || Number(port) > 65535) throw new Error('TINY_LAB_PORT 必须在 0 到 65535 之间。')
-  compose('tiny-agent-lab', labSecret(), port).run(args, { timeout: 300_000 })
+  const port = process.env.TINY_DOCKER_PORT ?? '4317'
+  if (!/^\d{1,5}$/.test(port) || Number(port) > 65535) throw new Error('TINY_DOCKER_PORT 必须在 0 到 65535 之间。')
+  compose('tiny-agent', process.env.TINY_DOCKER_SECRET || dockerSecret(), port).run(args, { timeout: 300_000 })
 } catch (error) {
   console.error(error instanceof Error ? error.message : 'Compose 命令失败')
   process.exitCode = 1

@@ -1,4 +1,4 @@
-import { counter } from '../../core/context.ts'
+import { countTokens } from '../../core/context.ts'
 import type { Pool } from 'pg'
 import { z } from 'zod'
 import { transaction } from '../../infra/transaction.ts'
@@ -32,17 +32,17 @@ const candidateLimit = 120
 export async function initKnowledge(db: Pool): Promise<void> {
   await transaction(db, async tx => {
     await tx.query(lock)
-    await tx.query(`CREATE TABLE IF NOT EXISTS tiny_project_prompts (
+    await tx.query(`CREATE TABLE IF NOT EXISTS project_prompts (
       version int PRIMARY KEY,
       text text NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS tiny_knowledge_docs (
+    CREATE TABLE IF NOT EXISTS knowledge_docs (
       id serial PRIMARY KEY,
       title text NOT NULL,
       text text NOT NULL,
       approved boolean NOT NULL DEFAULT false
     )`)
-    await tx.query(`INSERT INTO tiny_project_prompts(version,text) VALUES (1,$1)
+    await tx.query(`INSERT INTO project_prompts(version,text) VALUES (1,$1)
       ON CONFLICT(version) DO NOTHING`, ['先复现，再申请修改，最后验证。'])
     await initLongMemory(tx)
   })
@@ -50,8 +50,8 @@ export async function initKnowledge(db: Pool): Promise<void> {
 
 export async function library(db: Pool): Promise<{ prompts: Prompt[], docs: Doc[] }> {
   const [prompts, docs] = await Promise.all([
-    db.query<Prompt>('SELECT version,text FROM tiny_project_prompts ORDER BY version DESC'),
-    db.query<Doc>(`SELECT id,title,text,approved FROM tiny_knowledge_docs
+    db.query<Prompt>('SELECT version,text FROM project_prompts ORDER BY version DESC'),
+    db.query<Doc>(`SELECT id,title,text,approved FROM knowledge_docs
       WHERE memory_key IS NULL AND supersedes_id IS NULL AND revoked_at IS NULL ORDER BY id DESC`),
   ])
   return { prompts: prompts.rows, docs: docs.rows }
@@ -62,8 +62,8 @@ export async function addPrompt(db: Pool, text: string): Promise<number> {
   return transaction(db, async tx => {
     // Serialize version assignment across callers before reading the current maximum.
     await tx.query(lock)
-    const { rows } = await tx.query<{ version: number }>(`INSERT INTO tiny_project_prompts(version,text)
-      SELECT MAX(version)+1,$1 FROM tiny_project_prompts RETURNING version`, [value])
+    const { rows } = await tx.query<{ version: number }>(`INSERT INTO project_prompts(version,text)
+      SELECT MAX(version)+1,$1 FROM project_prompts RETURNING version`, [value])
     return rows[0].version
   })
 }
@@ -72,14 +72,14 @@ export async function addDoc(db: Pool, title: string, text: string): Promise<num
   const validTitle = docTitle.parse(title)
   const validText = docText.parse(text)
   const searchTerms = extractTerms(`${validTitle}\n${validText}`)
-  const { rows } = await db.query<{ id: number }>(`INSERT INTO tiny_knowledge_docs(title,text,search_terms)
+  const { rows } = await db.query<{ id: number }>(`INSERT INTO knowledge_docs(title,text,search_terms)
     VALUES ($1,$2,$3::text[]) RETURNING id`, [validTitle, validText, searchTerms])
   return rows[0].id
 }
 
 export async function approveDoc(db: Pool, id: number): Promise<boolean> {
   if (!Number.isInteger(id) || id < 1 || id > 2147483647) return false
-  const result = await db.query(`UPDATE tiny_knowledge_docs SET approved=true,
+  const result = await db.query(`UPDATE knowledge_docs SET approved=true,
     revision=revision+CASE WHEN approved THEN 0 ELSE 1 END WHERE id=$1 AND memory_key IS NULL AND supersedes_id IS NULL AND revoked_at IS NULL`, [id])
   if (result.rowCount) await indexMemory(db,id)
   return result.rowCount === 1
@@ -98,14 +98,14 @@ async function backfillMissingTerms(db: Pool): Promise<void> {
   // Complete any pending legacy rows in bounded batches so the indexed GIN query never misses them.
   for (;;) {
     const { rows } = await db.query<{ id: number, title: string, text: string }>(`
-      SELECT id, title, text FROM tiny_knowledge_docs
+      SELECT id, title, text FROM knowledge_docs
       WHERE search_terms IS NULL AND ${activeMemory.replaceAll('d.', '')} ORDER BY id LIMIT 256`)
     if (!rows.length) return
     const payload = JSON.stringify(rows.map(row => ({
       id: row.id,
       terms: extractTerms(`${row.title}\n${row.text}`),
     })))
-    await db.query(`UPDATE tiny_knowledge_docs d SET search_terms=v.terms
+    await db.query(`UPDATE knowledge_docs d SET search_terms=v.terms
       FROM jsonb_to_recordset($1::jsonb) AS v(id int, terms text[])
       WHERE d.id=v.id AND d.search_terms IS NULL`, [payload])
     if (rows.length < 256) return
@@ -125,7 +125,7 @@ function snippet(text: string, match: number, length: number) {
 function contextSize(sources: Source[]) {
   const json = JSON.stringify(sources.map(({ id,title,text }) => ({id,title,text})))
   const bytes = Buffer.byteLength(json)
-  return { bytes, estimatedTokens:counter('o200k_base')(json) }
+  return { bytes, estimatedTokens: countTokens('o200k_base')(json) }
 }
 
 export async function retrieveMemory(db: Pool, query: string, manualOnly = false): Promise<Recall> {
@@ -144,7 +144,7 @@ export async function retrieveMemory(db: Pool, query: string, manualOnly = false
   let pgvector = false
   if (config) {
     const { rows:[caps] } = await db.query<{ indexed: boolean, pgvector: boolean }>(`SELECT
-      EXISTS (SELECT 1 FROM tiny_knowledge_docs d WHERE ${activeMemory}${manualFilter} AND d.embedding_space=$1 AND d.embedding IS NOT NULL) AS indexed,
+      EXISTS (SELECT 1 FROM knowledge_docs d WHERE ${activeMemory}${manualFilter} AND d.embedding_space=$1 AND d.embedding IS NOT NULL) AS indexed,
       (to_regtype('vector') IS NOT NULL AND EXISTS (SELECT 1 FROM pg_extension WHERE extname='vector')) AS pgvector`, [config.space])
     if (caps.indexed) {
       vector = (await embed(config,[value]))?.[0]
@@ -158,7 +158,7 @@ export async function retrieveMemory(db: Pool, query: string, manualOnly = false
   let rows: RecallRow[]
   if (vector) {
     const { rows: [compat] } = await db.query<{ compatible: boolean }>(`SELECT EXISTS (
-      SELECT 1 FROM tiny_knowledge_docs d
+      SELECT 1 FROM knowledge_docs d
       WHERE ${activeMemory}${manualFilter} AND d.embedding_space=$1 AND cardinality(d.embedding)=cardinality($2::real[])
     ) AS compatible`, [config!.space, vector])
     if (compat.compatible) {
@@ -172,14 +172,14 @@ export async function retrieveMemory(db: Pool, query: string, manualOnly = false
     const result = await db.query<RecallRow>(`
       WITH lexical AS (
         SELECT d.id, ${kwCount} AS keyword_matches
-        FROM tiny_knowledge_docs d
+        FROM knowledge_docs d
         WHERE ${activeMemory}${manualFilter} AND d.search_terms && $1::text[]
         ORDER BY keyword_matches DESC, d.id ASC
         LIMIT ${candidateLimit}
       ),
       semantic AS (
         SELECT d.id, ${cosineCase} AS cosine
-        FROM tiny_knowledge_docs d
+        FROM knowledge_docs d
         WHERE ${activeMemory}${manualFilter}
           AND d.embedding_space=$2 AND d.embedding IS NOT NULL
           AND ${cosineCase} >= 0.45
@@ -193,7 +193,7 @@ export async function retrieveMemory(db: Pool, query: string, manualOnly = false
         COALESCE(l.keyword_matches, ${kwCount}, 0) AS keyword_matches,
         COALESCE(s.cosine, ${cosineCase}) AS cosine
       FROM combined c
-      JOIN tiny_knowledge_docs d ON d.id=c.id
+      JOIN knowledge_docs d ON d.id=c.id
       LEFT JOIN lexical l ON l.id=c.id
       LEFT JOIN semantic s ON s.id=c.id
       WHERE ${activeMemory}${manualFilter}`, [keywordArray, config!.space, vector])
@@ -204,7 +204,7 @@ export async function retrieveMemory(db: Pool, query: string, manualOnly = false
       SELECT d.id, d.title, d.text, ${evidenceColumn},
         ${kwCount} AS keyword_matches,
         NULL::double precision AS cosine
-      FROM tiny_knowledge_docs d
+      FROM knowledge_docs d
       WHERE ${activeMemory}${manualFilter} AND d.search_terms && $1::text[]
       ORDER BY keyword_matches DESC, d.id ASC
       LIMIT ${candidateLimit}`, [keywordArray])

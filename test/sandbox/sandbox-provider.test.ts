@@ -5,10 +5,10 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { projectShellAvailable, runProjectShell, runShell, shellAvailable } from '../../src/sandbox/index.ts'
-import { materialize } from '../../src/sandbox/workspace.ts'
+import { projectShellAvailable, runProjectShell, runShell, shellAvailable } from '../../src/sandbox/shell-sandbox.ts'
+import { materialize } from '../../src/sandbox/shell-workspace.ts'
 
-const input = { command: 'printf ready', source: 'const value = 1;\n', sessionId: 'session/A', runId: 'run/A', epoch: 1, callId: 'run/A/1' }
+const input = { command: 'printf ready', source: 'const value = 1;\n', sessionId: 'session/A', runId: 'run/A', leaseVersion: 1, callId: 'run/A/1' }
 const mac = process.platform === 'darwin' && process.getuid?.() !== 0
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 
@@ -111,7 +111,7 @@ test('parallel Seatbelt epochs use private copies and abort discards candidate w
   const signal = AbortSignal.timeout(350)
   const stale = assert.rejects(runShell({ ...input, command: 'printf late > sum.js; while :; do :; done', signal }),
     { name: 'TimeoutError' })
-  const candidate = await runShell({ ...input, epoch: 2, command: 'printf private > scratch; printf committed_candidate > sum.js' })
+  const candidate = await runShell({ ...input, leaseVersion: 2, command: 'printf private > scratch; printf committed_candidate > sum.js' })
   assert.equal(candidate.source, 'committed_candidate')
   const next = await runShell({ ...input, runId: 'run/B', callId: 'run/B/1',
     command: 'test ! -e scratch && exec /bin/cat sum.js' })
@@ -145,7 +145,7 @@ test('Seatbelt multi-file project shell runs node --test on TS, returns validate
     'src/math.ts': 'export function mul(a: number, b: number): number { return a * b }\n',
     'test/math.test.ts': "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { mul } from '../src/math.ts'\ntest('mul', () => assert.equal(mul(3, 4), 12))\n",
   }
-  const base = { sessionId: 'session/P', runId: 'run/P', epoch: 1, callId: 'run/P/1', files }
+  const base = { sessionId: 'session/P', runId: 'run/P', leaseVersion: 1, callId: 'run/P/1', files }
   const testRun = await runProjectShell({ ...base, command: 'node --test test/math.test.ts' })
   assert.equal(testRun.exitCode, 0, testRun.stderr)
   assert.deepEqual(testRun.files, files)

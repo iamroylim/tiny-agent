@@ -18,7 +18,7 @@ export async function guidePanel(view,api,id) {
   for (const line of lines) {
     if (line.startsWith('```mermaid')) {
       code = []
-      html+='<p>用户提交 → Control 保存任务 → Worker 准备上下文 → 模型决策</p><p>需要工具时，宿主检查权限、执行并提交回执，随后回到模型决策。模型回答后，系统保存结果并更新会话。</p>'
+      html+='<p>用户提交 → API Server 保存任务 → Worker 准备上下文 → 模型决策</p><p>需要工具时，宿主检查权限、执行并提交回执，随后回到模型决策。模型回答后，系统保存结果并更新会话。</p>'
       continue
     }
     if (line.startsWith('```')) {

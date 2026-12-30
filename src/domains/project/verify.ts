@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
-import { mutatingToolNames } from '../../control/settings.ts'
-import type { Turn, VerificationCheck, VerificationReport } from '../../core/runtime.ts'
+import { mutatingToolNames } from '../../infra/settings.ts'
+import type { ToolExecution, VerificationCheck, VerificationReport } from '../../core/runtime.ts'
 import { discoverProjectTargets, runProjectCheck } from '../../sandbox/project-check.ts'
 import type { ProjectFiles } from './files.ts'
 
@@ -27,13 +27,13 @@ function summarizeOutput(text: string, limit = 600) {
 export async function verifyProjectState(
   files: ProjectFiles,
   initialFiles: ProjectFiles,
-  turns: Turn[],
+  toolHistory: ToolExecution[],
   signal?: AbortSignal,
 ): Promise<{ report: VerificationReport, publishable: boolean }> {
   const checkedAt = new Date().toISOString()
   const { modified, presentModified } = changedProjectPaths(initialFiles, files)
-  const lastMutationIdx = turns.reduce(
-    (last, turn, i) => (mutatingToolNames.has(turn.call.name) && turn.result.status === 'ok' ? i : last),
+  const lastMutationIdx = toolHistory.reduce(
+    (last, execution, i) => (mutatingToolNames.has(execution.call.name) && execution.result.status === 'ok' ? i : last),
     -1,
   )
   const mutated = modified.length > 0 || lastMutationIdx >= 0
@@ -52,17 +52,17 @@ export async function verifyProjectState(
   }
 
   const checks: VerificationCheck[] = []
-  const postTurns = turns.slice(lastMutationIdx + 1)
+  const postExecutions = toolHistory.slice(lastMutationIdx + 1)
 
   // Audit the latest post-mutation check_js result per (path, expression) pair.
   const latestJsChecks = new Map<string, { label: string, passed: boolean, output: string }>()
-  for (const turn of postTurns) {
-    if (turn.call.name !== 'check_js') continue
-    const path = typeof turn.call.args.path === 'string' ? turn.call.args.path : ''
-    const expr = typeof turn.call.args.expression === 'string' ? turn.call.args.expression.trim() : ''
+  for (const execution of postExecutions) {
+    if (execution.call.name !== 'check_js') continue
+    const path = typeof execution.call.args.path === 'string' ? execution.call.args.path : ''
+    const expr = typeof execution.call.args.expression === 'string' ? execution.call.args.expression.trim() : ''
     const key = `${path}::${expr}`
-    const text = turn.result.text.trim()
-    const passed = turn.result.status === 'ok' && text !== 'false'
+    const text = execution.result.text.trim()
+    const passed = execution.result.status === 'ok' && text !== 'false'
     latestJsChecks.set(key, {
       label: `check_js ${path}: ${expr}`.slice(0, 120),
       passed,

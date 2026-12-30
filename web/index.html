@@ -56,7 +56,6 @@
     <div class="brand"><svg width="28" height="28" viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="9" fill="#4f46e5"/><path d="M8 12h16M16 12v12M9 19h3m8 0h3" stroke="white" stroke-width="3" stroke-linecap="round"/></svg>Tiny Agent</div>
     <small>工作空间</small>
     <a href="#runs"><svg viewBox="0 0 24 24"><path d="M5 4l15 8-15 8Z"/></svg>Agent 对话</a>
-    <a href="#personal" hidden><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M8 3v4m8-4v4M3 10h18m-12 5 2 2 4-4"/></svg>个人助手</a>
     <a href="#runtime"><svg viewBox="0 0 24 24"><path d="M3 6h4m4 0h10M3 12h10m4 0h4M3 18h6m4 0h8"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="11" cy="18" r="2"/></svg>运行配置</a>
     <a href="#memory"><svg viewBox="0 0 24 24"><path d="M5 5h14v14H5zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z"/></svg>长期记忆</a>
     <a href="#library"><svg viewBox="0 0 24 24"><path d="M4 4v16m5-16v16m5-15 5 14"/></svg>提示与知识</a>
@@ -67,7 +66,7 @@
     <a href="#eval"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 10h18M10 3v18"/></svg>Tiny Promptfoo</a>
     <small>学习</small>
     <a href="#learn"><svg viewBox="0 0 24 24"><path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5Q17 3 12 6v14"/></svg>零基础入门</a>
-    <a href="#exercise"><svg viewBox="0 0 24 24"><path d="M8 3h8m-6 0v6L4 19q-1 2 2 2h12q3 0 2-2L14 9V3M8 14h8"/></svg>离线练习</a>
+    <a href="#demo"><svg viewBox="0 0 24 24"><path d="M8 3h8m-6 0v6L4 19q-1 2 2 2h12q3 0 2-2L14 9V3M8 14h8"/></svg>离线练习</a>
     <a href="/topology" target="_blank" rel="noopener"><svg viewBox="0 0 24 24"><path d="M8 3h8v6H8zM3 15h7v6H3zm11 0h7v6h-7zM12 9v3m-6 3v-3h12v3"/></svg>运行拓扑 ↗</a>
     <div id="infra"></div>
   </nav>
@@ -75,7 +74,6 @@
   <header><div class="shell bar"><span id="crumb">工作空间　 /　Agent 对话</span><div class="actions"><span id="connection"></span><button id="reconnect" type="button">刷新并重连</button></div></div></header>
   <main class="shell" id="workbench">
     <div class="intro row"><div><h1 id="run-title">Agent 对话</h1><p id="scenario" class="muted">正在检查模型…</p></div>
-      <a class="link" id="back-personal" href="#personal" hidden>← 返回个人助手</a>
       <button type="button" id="fresh">＋ 新对话</button>
     </div>
     <div class="layout">
@@ -94,11 +92,11 @@
           </section>
           <section id="detail" hidden>
             <div class="row"><h2 id="task-title"></h2><div class="actions"><span id="status" class="tag" role="status"></span><button id="step" type="button" hidden>下一步</button><button id="interrupt" type="button" hidden>打断</button><button id="cancel" class="danger" type="button" hidden>取消任务</button></div></div>
-            <ul class="facts"><li>步数<strong id="steps"></strong></li><li>执行轮次<strong id="epoch"></strong></li><li>模型<strong id="model"></strong></li><li>权限<strong id="policy"></strong></li><li id="verify-fact" hidden>验证<strong id="verify-status"></strong></li><li id="publish-fact" hidden>发布<strong id="publish-status"></strong></li></ul>
+            <ul class="facts"><li>步数<strong id="steps"></strong></li><li>租约版本<strong id="lease-version"></strong></li><li>模型<strong id="model"></strong></li><li>权限<strong id="policy"></strong></li><li id="verify-fact" hidden>验证<strong id="verify-status"></strong></li><li id="publish-fact" hidden>发布<strong id="publish-status"></strong></li></ul>
             <details id="run-config"><summary>本轮配置 <span id="config-version"></span></summary>
               <p id="config-rules"></p><p id="config-tools"></p><h3>系统提示词</h3><pre id="config-prompt"></pre>
             </details>
-            <p class="run-id muted">任务 ID <span id="run-id"></span></p><p id="verify-note" class="notice" role="status" hidden></p><p id="calendar-receipt" class="notice" role="status" hidden></p><div id="receipts"></div><div id="responding" role="status" hidden><i></i> 等待模型输出…</div>
+            <p class="run-id muted">任务 ID <span id="run-id"></span></p><p id="verify-note" class="notice" role="status" hidden></p><div id="receipts"></div><div id="responding" role="status" hidden><i></i> 等待模型输出…</div>
             <div id="live-reply" hidden><div class="row"><span id="stream-status" role="status">Tiny Agent · 流式输出中</span><button type="button" id="stop-stream">停止生成</button></div>
               <details id="thinking-live" hidden><summary>思考过程</summary><pre id="thinking-delta"></pre></details>
               <pre id="delta" hidden></pre></div>
@@ -123,8 +121,7 @@
           <div class="row">
             <div class="actions">
               <button id="attach" type="button">＋ 添加文件</button>
-              <label class="row" for="debug-mode"><select id="debug-mode" aria-label="学习模式"><option value="normal">连续运行</option><option value="inspect">三维调试 · 首步暂停</option><option value="step">每个工具后暂停</option><option value="handoff">首次租约到期</option></select></label>
-              <label class="row" for="personal-debug-mode" hidden><select id="personal-debug-mode" aria-label="学习模式"><option value="normal">连续运行</option><option value="step">每个工具后暂停</option></select></label>
+              <label class="row" for="debug-mode"><select id="debug-mode" aria-label="学习模式"><option value="off">连续运行</option><option value="break-on-start">三维调试 · 首步暂停</option><option value="pause-after-tool">每个工具后暂停</option><option value="expire-first-lease">首次租约到期</option></select></label>
               <label class="row" for="permission"><select id="permission" aria-label="本轮权限"><option value="ask">修改前审批</option><option value="read-only">只读与检查</option></select></label>
             </div>
             <button id="submit" class="primary" type="submit" disabled>发送 ↑</button>

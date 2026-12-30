@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { previewBudget } from '../../src/observability/context-lab.ts'
-import { defaults } from '../../src/control/settings.ts'
-import { prepareContext } from '../../src/core/context.ts'
-import type { Turn } from '../../src/core/runtime.ts'
+import { previewBudget } from '../../src/observability/context-preview.ts'
+import { defaults } from '../../src/infra/settings.ts'
+import { fitContextToBudget } from '../../src/core/context.ts'
+import type { ToolExecution } from '../../src/core/runtime.ts'
 import { contextPanel } from '../../web/scripts/context-view.js'
 
 class View {
@@ -63,25 +63,25 @@ class View {
 test('run step shows the observed usage and safely compares a clipped tool result to the saved original', async () => {
   const task = '</option><img src=x onerror=boom()>'
   const id = 'run-test'
-  const turn: Turn = {id:id+'/1',call:{name:'read_file',args:{path:'data.txt'}},
-    result:{status:'ok',text:'<script>boom()</script>\n'+'一行观察文本。\n'.repeat(3500)}}
-  const policy = {...defaults.context,window:8192,outputReserve:2048,safetyMargin:512,keepRecentTokens:3072,summaryTokens:768}
-  const tools = [{type:'function',function:{name:'read_file',parameters:{type:'object'}}}]
-  const first = prepareContext({task,memory:'',turns:[]},tools,'openai',policy)
-  const second = prepareContext({task,systemPrompt:task,memory:'',turns:[turn]},tools,'openai',policy)
-  assert.equal(second.report.pruned,1)
-  const list = [{id,task}]
+  const turn: ToolExecution = { id: id + '/1', call: { name: 'read_file', args: { path: 'data.txt' } },
+    result: { status: 'ok', text: '<script>boom()</script>\n' + '一行观察文本。\n'.repeat(3500) } }
+  const policy = { ...defaults.context, window: 8192, outputReserve: 2048, safetyMargin: 512, keepRecentTokens: 3072, summaryTokens: 768 }
+  const tools = [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object' } } }]
+  const first = fitContextToBudget({ task, sharedNote: '', toolHistory: [] }, tools, 'openai', policy)
+  const second = fitContextToBudget({ task, systemPrompt: task, sharedNote: '', toolHistory: [turn] }, tools, 'openai', policy)
+  assert.equal(second.report.pruned, 1)
+  const list = [{ id, task }]
   const usage = [
-    {step:1,outcome:'call',input_tokens:null,output_tokens:null,cached_tokens:null,reasoning_tokens:null,context_report:first.report},
-    {step:2,outcome:'answer',input_tokens:123,output_tokens:0,cached_tokens:98,reasoning_tokens:42,context_report:second.report},
+    { step: 1, outcome: 'call', input_tokens: null, output_tokens: null, cached_tokens: null, reasoning_tokens: null, budget_report: first.report },
+    { step: 2, outcome: 'answer', input_tokens: 123, output_tokens: 0, cached_tokens: 98, reasoning_tokens: 42, budget_report: second.report },
   ]
   const calls: string[] = []
   const early = Promise.withResolvers<unknown>()
   const view = new View()
-  await contextPanel(view,async (path:string)=>{
+  await contextPanel(view, async (path: string) => {
     calls.push(path)
-    if (path==='/runs') return list
-    if (path==='/runs/'+id) return {id,task,usage,model:'llm',status:'done',turns:[turn]}
+    if (path === '/runs') return list
+    if (path === '/runs/' + id) return { id, task, usage, model: 'llm', status: 'done', toolHistory: [turn] }
     if (path.endsWith('/2')) return {...second,input:123,output:0,cached:98,reasoning:42}
     if (path.endsWith('/1')) return early.promise
     assert.fail(path)
@@ -117,11 +117,11 @@ test('unavailable payload leaves the run’s budget and cached summary provenanc
   const view = new View()
   await contextPanel(view,async (path:string)=>{
     if (path==='/runs') return []
-    if (path==='/runs/older') return {id:'older',status:'waiting',model:'offline',usage:[
-      {step:1,outcome:'pending',input_tokens:null,output_tokens:null,context_report:{
-        ...defaults.context,summarySource:'cached',before:180,after:180,limit:320,trigger:280,strategy:'full',
-      }},
-    ]}
+    if (path === '/runs/older') return { id: 'older', status: 'waiting', model: 'mock', usage: [
+      { step: 1, outcome: 'pending', input_tokens: null, output_tokens: null, budget_report: {
+        ...defaults.context, summarySource: 'cached', before: 180, after: 180, limit: 320, trigger: 280, strategy: 'full',
+      } },
+    ] }
     assert.equal(path,'/runs/older/context/1')
     throw new Error('此步没有可查看的上下文')
   },'older')
