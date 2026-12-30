@@ -101,8 +101,9 @@ npm run lab
 访问 `http://127.0.0.1:4317` 即可使用控制台、运行透视（`/#flow`）、Trace 瀑布图（`/#traces`）、评测矩阵（`/#eval`）与三维单步调试器（`/#debug`）。
 
 常用环境变量：
-- `TINY_MODEL=openai:<model-id>` — 连接 OpenAI 兼容本地推理服务（`OPENAI_BASE_URL`，默认 `http://127.0.0.1:1234`）
-- `TINY_MODEL=route:<name>` 配合 `TINY_ROUTES` — 配置有序降级路由（详见 [ADR 0005](docs/decisions/0005-model-gateway.md)）
+- `TINY_MODEL=openai:<model-id>` — 连接 OpenAI 兼容推理服务（`OPENAI_BASE_URL`，默认 `http://127.0.0.1:1234`；连接云端 HTTPS API 时配置 `TINY_LLM_ALLOW_HOSTS=api.openai.com` 与 `OPENAI_API_KEY`）
+- `TINY_MODEL=route:<name>` 配合 `TINY_ROUTES` — 配置有序降级路由，内置候选冷却熔断与 `Retry-After` 退避（详见 [ADR 0005](docs/decisions/0005-model-gateway.md)）
+- `TINY_LLM_TTFT_MS` / `TINY_LLM_IDLE_MS` / `TINY_LLM_TIMEOUT_MS` — 分别控制首字超时（默认 `30000`）、流式字间空闲超时（`15000`）与总超时上限（`300000`）
 - `TINY_MODEL=offline` — 无需真实 LLM，使用确定性离线决策脚本运行全套基础设施链路
 - `TINY_LAB_REDIS=redis-server` — 通过 Unix Socket 挂载临时本地 Redis
 

@@ -70,7 +70,8 @@ function currentMessages(data) {
 }
 
 function stepEvidence(dispatch, payload, offline) {
-  const summary = note('留档：' + (stepLocations[dispatch.context] ?? '未知'))
+  const cachedNote = dispatch.cached != null ? ' · 缓存命中 ' + dispatch.cached.toLocaleString() + ' Token' : ''
+  const summary = note('留档：' + (stepLocations[dispatch.context] ?? '未知') + cachedNote)
   if (!payload) return summary + empty('此步还没有可查看的模型输入。')
   const source = 'step-' + dispatch.step
   const messages = Array.isArray(payload.messages) ? payload.messages : []

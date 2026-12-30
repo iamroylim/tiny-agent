@@ -8,7 +8,7 @@ import type { Pool } from 'pg'
 import type { span } from '../../observability/trace.ts'
 import { gateway, type Usage } from '../../llm/gateway.ts'
 import { delegation, planUpdate, readOnly, type ChildTask, type TeamPlan } from './schema.ts'
-import type { Route, RouteAttempt } from '../../llm/router.ts'
+import type { Route, RouteAttempt, RouteBreaker } from '../../llm/router.ts'
 import { runLoop, startRun, type Call, type Decide, type Execute, type Result, type Turn } from '../runtime.ts'
 import { loadSkill, toolRunner } from '../tools.ts'
 
@@ -18,7 +18,7 @@ export type TeamSpan = Parameters<typeof span>[2]
 export type TeamToolResult = Result & { teamSpans?: TeamSpan[] }
 export type TeamToolInput = {
   policy?: ContextPolicy, call: Call, callId: string, turns: Turn[], files?:ProjectFiles, source: string, model: string, route?: Route,
-  enabledTools: string[], signal?: AbortSignal, db: Pool, runId: string, epoch: number, step: number,
+  breaker?: RouteBreaker, enabledTools: string[], signal?: AbortSignal, db: Pool, runId: string, epoch: number, step: number,
 }
 
 // Read the full checkpoint, since the model-facing tool history can be compacted.
@@ -90,7 +90,7 @@ async function runChild(input: TeamToolInput, task: ChildTask, batchSignal: Abor
     if (!receipt) return { name: 'check_js', args: { path: 'sum.js', expression: task.offlineCheck! } }
     return { answer: `Offline check returned ${receipt.status}: ${receipt.text}` }
   } : gateway(input.model, {
-    route: input.route, signal, policy:input.policy,
+    route: input.route, breaker: input.breaker, signal, policy:input.policy,
     usage: counts => { usage = counts },
     record: async attempts => { routes = attempts.map(attempt => ({ ...attempt })) },
   })

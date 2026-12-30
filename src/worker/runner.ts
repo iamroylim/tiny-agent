@@ -10,7 +10,7 @@ import { runShell, shellAvailable } from '../sandbox/index.ts'
 import type { Pool } from 'pg'
 import { runLoop, startRun, type Execute, type Journal } from '../core/runtime.ts'
 import { gateway, type Usage } from '../llm/gateway.ts'
-import type { RouteAttempt } from '../llm/router.ts'
+import { RouteBreaker, RouteCoolingError, type RouteAttempt } from '../llm/router.ts'
 import { span, score } from '../observability/trace.ts'
 import { review } from '../core/learning.ts'
 import { editSchema, loadSkill, selectedSkill, shellSchema } from '../core/tools.ts'
@@ -22,7 +22,7 @@ import { bookingProposal, calendarTool, isOccupied } from '../domains/personal/c
 import { agendaReply, bookArgs } from '../domains/personal/agent.ts'
 import type { Bus } from '../infra/bus.ts'
 
-export type Services = { db: Pool, objects: Objects, bus: Bus, backend?: string }
+export type Services = { db: Pool, objects: Objects, bus: Bus, backend?: string, breaker?: RouteBreaker }
 class Waiting extends Error {}
 
 export async function processJob(services: Services, job: Job, signal?: AbortSignal) {
@@ -31,7 +31,7 @@ export async function processJob(services: Services, job: Job, signal?: AbortSig
   finally { await env.close() }
 }
 
-async function runJob({ db, objects, bus }: Services, job: Job, env: ReturnType<typeof sandbox>, signal?: AbortSignal) {
+async function runJob({ db, objects, bus, breaker }: Services, job: Job, env: ReturnType<typeof sandbox>, signal?: AbortSignal) {
   const project = job.context.mode === 'agent'
   const personal = job.context.personal
   if ((job.context.mode === 'personal') !== !!personal) throw new Error('Personal context mismatch')
@@ -78,7 +78,7 @@ async function runJob({ db, objects, bus }: Services, job: Job, env: ReturnType<
       await capture('context',{report:prepared.report,messageCount:prepared.messages.length,
         toolCount:Array.isArray(prepared.tools)?prepared.tools.length:0,messages:prepared.messages,tools:prepared.tools})
     },
-    usage: counts => { usage = counts }, signal, route: job.context.route,
+    usage: counts => { usage = counts }, signal, route: job.context.route, breaker,
     async record(attempts) {
       const n = attempts.length
       const starting = attempts[n - 1].outcome === 'started'
@@ -163,8 +163,8 @@ async function runJob({ db, objects, bus }: Services, job: Job, env: ReturnType<
       const kind = selected ? 'skill.select' : e.type
       await owned(db, job, async tx => {
         if (e.type === 'model') {
-          await tx.query(`UPDATE tiny_dispatches SET input_tokens=$3,output_tokens=$4,outcome=$5
-            WHERE run_id=$1 AND step=$2`, [id, e.step, usage?.input, usage?.output, e.status])
+          await tx.query(`UPDATE tiny_dispatches SET input_tokens=$3,output_tokens=$4,cached_tokens=$5,outcome=$6
+            WHERE run_id=$1 AND step=$2`, [id, e.step, usage?.input, usage?.output, usage?.cached ?? null, e.status])
           await span(tx, id, { id:parent + '/g' + e.step, parent,
             kind:selected ? 'decision' : 'generation', name:selected ? '用户选择 Skill' : routes.at(-1)?.model ?? job.model,
             status:e.status, start:modelStart, ms:e.ms ?? 0,
@@ -237,7 +237,7 @@ async function runJob({ db, objects, bus }: Services, job: Job, env: ReturnType<
       // A child can never bypass a parent's per-call approval using its own executor.
       const enabledTools = runtime.enabledTools.filter(t=>t===call.name || !runtime.askTools.some(a=>a===t))
       const {teamSpans:children,...result} = await runTeamTool({call,callId,turns:run.turns,source:state.source,files:state.files,
-        model:job.model,route:job.context.route,enabledTools,signal,db,policy:runtime.context,runId:job.id,epoch:job.epoch,step:run.steps})
+        model:job.model,route:job.context.route,breaker,enabledTools,signal,db,policy:runtime.context,runId:job.id,epoch:job.epoch,step:run.steps})
       signal?.throwIfAborted()
       teamSpans = children ?? []
       return result
@@ -298,6 +298,7 @@ export type WorkerOptions = { concurrency?: number, pollMs?: number, jitterMs?: 
 
 export function worker(services: Services, name: string, leaseMs = 15000, options: WorkerOptions = {}) {
   const { db, bus } = services
+  const workerServices: Services = { ...services, breaker: services.breaker ?? new RouteBreaker() }
   const concurrency = Math.max(1, Math.floor(options.concurrency ?? 1))
   const pollMs = Math.max(50, Math.floor(options.pollMs ?? 1000))
   const jitterMs = Math.max(0, Math.floor(options.jitterMs ?? Math.floor(pollMs / 2)))
@@ -321,7 +322,7 @@ export function worker(services: Services, name: string, leaseMs = 15000, option
     const pulse = setInterval(check, Math.floor(leaseMs / 3))
     const unsubscribe = bus.onCancel(job.id, check)
     try {
-      await processJob(services, job, abort.signal)
+      await processJob(workerServices, job, abort.signal)
     } catch (error) {
       // On graceful stop, release lease back to queued once local I/O & sandbox are closed.
       if (abort.signal.aborted) {
@@ -342,8 +343,9 @@ export function worker(services: Services, name: string, leaseMs = 15000, option
         let detail = '执行失败 · ' + message
         if (job.context.mode === 'agent' && error instanceof Error) {
           if (error instanceof ContextOverflow) detail = '本轮输入超过模型上下文上限，请缩短消息或精简系统提示。'
-          else if (message === 'TimeoutError') detail = '模型请求超时，请检查本机推理服务。'
-          else if (error.message === 'fetch failed' || /^(Ollama|OpenAI-compatible) HTTP /.test(error.message)) detail = '无法调用本机模型，请检查服务、模型名称和可用内存。'
+          else if (error instanceof RouteCoolingError) detail = '模型候选均处于限流冷却中，请稍后重试。'
+          else if (message === 'TimeoutError') detail = '模型请求超时，请检查推理服务或网络。'
+          else if (error.message === 'fetch failed' || /^(Ollama|OpenAI-compatible) HTTP /.test(error.message)) detail = '无法调用模型服务，请检查端点配置、鉴权与可用内存。'
           else if (/Ollama|OpenAI-compatible|tool call|Model returned|Tool input/.test(error.message)) detail = '模型回复不完整或工具调用格式不正确，请细分任务后重试。'
         }
         await release(db, job, 'failed', detail).catch(err => {
