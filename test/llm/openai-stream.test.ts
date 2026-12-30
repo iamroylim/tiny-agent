@@ -166,3 +166,27 @@ test('OpenAI routing keeps busy fallback and stops after a broken HTTP 200 strea
   assert.deepEqual(models, ['first', 'second', 'first'])
   assert.deepEqual(seen, ['second', 'partial'])
 })
+
+test('OpenAI captures cached_tokens from SSE prompt_tokens_details and JSON cache_read_input_tokens', async () => {
+  const usage: unknown[] = []
+  const sseDecide = gateway('openai:local', {
+    usage: value => usage.push(value),
+    delta() {},
+  }, async () => sse(chunk({ content: 'cached' }) + stop + event({
+    choices: [],
+    usage: { prompt_tokens: 1000, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 800 } },
+  }) + done))
+  assert.deepEqual(await sseDecide(context), { answer: 'cached' })
+
+  const jsonDecide = gateway('openai:local', {
+    usage: value => usage.push(value),
+  }, async () => Response.json({
+    choices: [{ message: { content: 'anthropic-style' } }],
+    usage: { prompt_tokens: 500, completion_tokens: 10, cache_read_input_tokens: 450 },
+  }))
+  assert.deepEqual(await jsonDecide(context), { answer: 'anthropic-style' })
+  assert.deepEqual(usage, [
+    { input: 1000, output: 20, cached: 800 },
+    { input: 500, output: 10, cached: 450 },
+  ])
+})

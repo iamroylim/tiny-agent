@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
-import { gateway } from '../../src/llm/gateway.ts'
+import { gateway, ollamaEndpoint, openaiEndpoint, pinnedHttpsFetch } from '../../src/llm/gateway.ts'
+import { parseRetryAfter, RouteBreaker, RouteCoolingError, type RouteAttempt } from '../../src/llm/router.ts'
 import type { Turn } from '../../src/core/runtime.ts'
 import { tools } from '../../src/core/tools.ts'
 
@@ -292,4 +293,256 @@ test('runtime sends the system message and only enabled tools to both model adap
       assert.deepEqual(await decide({ ...context,systemPrompt,enabledTools }),{answer:'ok'})
     }
   }
+})
+
+test('remote HTTPS allowlist supports Bearer auth, base paths, and blocks SSRF targets', async t => {
+  env(t, 'OPENAI_BASE_URL', 'https://openrouter.ai/api/v1')
+  env(t, 'OPENAI_API_KEY', 'sk-test-secret')
+  env(t, 'TINY_LLM_ALLOW_HOSTS', 'OpenRouter.ai, api.openai.com, 169.254.169.254, 10.0.0.1')
+  env(t, 'OLLAMA_BASE_URL', 'http://127.0.0.1:11434')
+
+  assert.equal(openaiEndpoint('https://api.openai.com'), 'https://api.openai.com/v1/chat/completions')
+  assert.equal(openaiEndpoint('https://api.openai.com/v1/'), 'https://api.openai.com/v1/chat/completions')
+  assert.equal(openaiEndpoint('https://openrouter.ai/api/v1'), 'https://openrouter.ai/api/v1/chat/completions')
+  assert.equal(ollamaEndpoint('https://openrouter.ai/proxy/api/chat', '/api/show'), 'https://openrouter.ai/proxy/api/show')
+  assert.equal(ollamaEndpoint('https://openrouter.ai/proxy/api/chat', '/api/chat'), 'https://openrouter.ai/proxy/api/chat')
+
+  // Connection-time DNS lookup rejects allowlisted hostnames resolving to private/loopback/metadata IPs.
+  for (const [address, family] of [
+    ['169.254.169.254', 4], ['10.0.0.1', 4], ['127.0.0.1', 4], ['::1', 6], ['::ffff:169.254.169.254', 6],
+  ] as const) {
+    await assert.rejects(
+      pinnedHttpsFetch('https://api.openai.com/v1/chat/completions', { method: 'POST', body: '{}' },
+        (_host, _opts, cb) => cb(null, [{ address, family }])),
+      /private or link-local/,
+    )
+  }
+
+  // Real HTTPS transport unwraps Node AbortError back into TimeoutError when TTFT fires before headers.
+  await assert.rejects(
+    pinnedHttpsFetch(
+      'https://api.openai.com/v1/chat/completions',
+      { method: 'POST', body: '{}', signal: AbortSignal.timeout(30) },
+      () => { /* Hold DNS lookup past the timeout to exercise real node:https abort handling. */ },
+    ),
+    (err: unknown) => err instanceof Error && err.name === 'TimeoutError',
+  )
+
+  const packets: unknown[] = []
+  const decide = gateway('openai:gpt-4.1-mini', {
+    ...ignoreUsage,
+    wire: async packet => { packets.push(packet) },
+  }, async (url, init) => {
+    assert.equal(url, 'https://openrouter.ai/api/v1/chat/completions')
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer sk-test-secret')
+    return Response.json(answer('remote ok'))
+  })
+  assert.deepEqual(await decide(context), { answer: 'remote ok' })
+  assert.equal(JSON.stringify(packets).includes('sk-test-secret'), false)
+
+  // Ollama never receives OPENAI_API_KEY.
+  await gateway('llama', ignoreUsage, async (_url, init) => {
+    assert.equal(new Headers(init?.headers).has('authorization'), false)
+    return Response.json({ message: { content: 'local ok' } })
+  })(context)
+
+  for (const [bad, pattern] of [
+    ['http://openrouter.ai/api/v1', /HTTPS/],
+    ['https://unlisted.example/v1', /TINY_LLM_ALLOW_HOSTS/],
+    ['https://169.254.169.254/v1', /private or link-local/],
+    ['https://10.0.0.1/v1', /private or link-local/],
+    ['https://openrouter.ai/api/v1?x=1', /credentials/],
+  ] as const) {
+    process.env.OPENAI_BASE_URL = bad
+    await assert.rejects(decide(context), pattern)
+  }
+})
+
+test('split timeouts enforce TTFT and stream idle limits while allowing steady streaming', { timeout: 5000 }, async t => {
+  env(t, 'OPENAI_BASE_URL')
+  const bytes = new TextEncoder()
+  const sseHeaders = { headers: { 'Content-Type': 'text/event-stream' } }
+
+  // 1. Slow first byte hits TTFT timeout even after HTTP 200 headers arrive.
+  let cancelled = false
+  const ttftDecide = gateway('openai:local', {
+    ...ignoreUsage, delta() {}, timeouts: { ttftMs: 40, idleMs: 200, totalMs: 1000 },
+  }, async () => new Response(new ReadableStream({ cancel() { cancelled = true } }), sseHeaders))
+  await assert.rejects(ttftDecide(context), (err: unknown) =>
+    err instanceof Error && err.name === 'TimeoutError' && /TTFT/.test(err.message))
+  assert.equal(cancelled, true)
+
+  // 2. Steady stream lasting longer than both ttftMs and idleMs succeeds under totalMs.
+  const chunks = [
+    'data: {"choices":[{"index":0,"delta":{"content":"a"}}]}\n\n',
+    'data: {"choices":[{"index":0,"delta":{"content":"b"}}]}\n\n',
+    'data: {"choices":[{"index":0,"delta":{"content":"c"},"finish_reason":"stop"}]}\n\n',
+    'data: [DONE]\n\n',
+  ]
+  const steadyDecide = gateway('openai:local', {
+    ...ignoreUsage, delta() {}, timeouts: { ttftMs: 80, idleMs: 60, totalMs: 1000 },
+  }, async () => new Response(new ReadableStream({
+    async start(controller) {
+      for (const frame of chunks) {
+        await new Promise(r => setTimeout(r, 25))
+        controller.enqueue(bytes.encode(frame))
+      }
+      controller.close()
+    },
+  }), sseHeaders))
+  assert.deepEqual(await steadyDecide(context), { answer: 'abc' })
+
+  // 3. Stream that stalls after first chunk hits idle timeout.
+  let idleCancelled = false
+  const idleDecide = gateway('openai:local', {
+    ...ignoreUsage, delta() {}, timeouts: { ttftMs: 200, idleMs: 40, totalMs: 1000 },
+  }, async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(bytes.encode(chunks[0]))
+    },
+    cancel() { idleCancelled = true },
+  }), sseHeaders))
+  await assert.rejects(idleDecide(context), (err: unknown) =>
+    err instanceof Error && err.name === 'TimeoutError' && /idle/.test(err.message))
+  assert.equal(idleCancelled, true)
+
+  // 4. Slow request observer does not consume the TTFT budget before fetch starts.
+  const observedDecide = gateway('openai:local', {
+    ...ignoreUsage,
+    timeouts: { ttftMs: 40, idleMs: 200, totalMs: 1000 },
+    async wire(packet) {
+      if (packet.kind === 'request') await new Promise(r => setTimeout(r, 60))
+    },
+  }, async () => Response.json(answer('after slow wire')))
+  assert.deepEqual(await observedDecide(context), { answer: 'after slow wire' })
+
+  // 5. Direct HTTP error cancels unread response body before returning.
+  let errorBodyCancelled = false
+  const errDecide = gateway('openai:local', ignoreUsage, async () =>
+    new Response(new ReadableStream({ cancel() { errorBodyCancelled = true } }), { status: 503 }))
+  await assert.rejects(errDecide(context), /HTTP 503/)
+  assert.equal(errorBodyCancelled, true)
+})
+
+test('routing · RouteBreaker respects Retry-After, fails fast while cooling, and isolates concurrent success', async t => {
+  env(t, 'OLLAMA_BASE_URL')
+  let clock = Date.UTC(2026, 11, 30, 12, 0, 0)
+  assert.equal(parseRetryAfter('12', clock), 12_000)
+  assert.equal(parseRetryAfter('0', clock), 0)
+  assert.equal(parseRetryAfter('1.5', clock), undefined)
+  assert.equal(parseRetryAfter('Wed, 30 Dec 2026 12:00:15 GMT', clock), 15_000)
+  assert.equal(parseRetryAfter('Wednesday, 30-Dec-26 12:00:15 GMT', clock), 15_000)
+  assert.equal(parseRetryAfter('Thursday, 31-Dec-76 00:00:00 GMT', Date.UTC(2026, 0, 1, 0, 0, 0)), 0)
+  assert.equal(parseRetryAfter('Wed Dec 30 12:00:20 2026', clock), 20_000)
+  assert.equal(parseRetryAfter('Wed, 31 Feb 2026 12:00:15 GMT', clock), undefined)
+  assert.equal(parseRetryAfter('Wed, 30 Dec 2026 11:59:59 GMT', clock), 0)
+
+  const breaker = new RouteBreaker({ threshold: 2, cooldownMs: 30_000, maxCooldownMs: 120_000, now: () => clock, random: () => 0.5 })
+  const route = ['a', 'b', 'c'].map(model => ({ model, tools: true }))
+  const recorded: RouteAttempt[][] = []
+  const hit: string[] = []
+  let mode: 'retry-after' | 'b-busy' | 'recover' = 'retry-after'
+
+  const decide = gateway('route:local', {
+    ...ignoreUsage, route, breaker,
+    record: async attempts => { recorded.push(structuredClone(attempts)) },
+  }, async (_url, init) => {
+    const { model } = JSON.parse(String(init?.body))
+    hit.push(model)
+    if (mode === 'retry-after') {
+      if (model === 'a') return new Response(null, { status: 429, headers: { 'Retry-After': '10' } })
+      return Response.json({ message: { content: 'from-' + model } })
+    }
+    if (mode === 'b-busy') {
+      if (model === 'b') return new Response(null, { status: 503 })
+      return Response.json({ message: { content: 'from-' + model } })
+    }
+    return Response.json({ message: { content: 'recovered-' + model } })
+  })
+
+  // 1. Single 429 with Retry-After=10s immediately cools 'a' and records retryAfterMs.
+  assert.deepEqual(await decide(context), { answer: 'from-b' })
+  assert.deepEqual(hit, ['a', 'b'])
+  const firstRun = recorded.at(-1)!
+  assert.equal(firstRun[0].retryAfterMs, 10_000)
+  assert.equal(breaker.cooldownRemaining('a'), 10_000)
+
+  // 2. While 'a' is cooling, router skips 'a' and falls back from 'b' to 3rd candidate 'c'.
+  hit.length = 0
+  mode = 'b-busy'
+  assert.deepEqual(await decide(context), { answer: 'from-c' })
+  assert.deepEqual(hit, ['b', 'c'])
+  assert.deepEqual(recorded.at(-1)![0].skipped, ['a'])
+
+  // 3. Once cooldown elapses, 'a' is probed again and resets on success.
+  clock += 10_000
+  hit.length = 0
+  mode = 'recover'
+  assert.deepEqual(await decide(context), { answer: 'recovered-a' })
+  assert.deepEqual(hit, ['a'])
+  assert.equal(breaker.cooldownRemaining('a'), 0)
+
+  // 4. When all candidates are cooling, fail fast with zero requests until the soonest expires.
+  breaker.recordBusy('a', 20_000)
+  breaker.recordBusy('b', 5_000)
+  breaker.recordBusy('c', 15_000)
+  hit.length = 0
+  for (let i = 0; i < 3; i++) {
+    await assert.rejects(decide(context), (err: unknown) =>
+      err instanceof RouteCoolingError && err.retryAfterMs === 5_000)
+  }
+  assert.deepEqual(hit, [])
+  clock += 5_000
+  assert.deepEqual(await decide(context), { answer: 'recovered-b' })
+  assert.deepEqual(hit, ['b'])
+
+  // 5. An older in-flight request succeeding cannot clear a newer concurrent cooldown.
+  const started = Promise.withResolvers<void>()
+  const inFlight = Promise.withResolvers<Response>()
+  const raceRoute = [{ model: 'b', tools: true }]
+  const slowDecide = gateway('route:local', { ...ignoreUsage, route: raceRoute, breaker }, () => {
+    started.resolve()
+    return inFlight.promise
+  })
+  const pending = slowDecide(context)
+  await started.promise
+  breaker.recordBusy('b', 15_000)
+  inFlight.resolve(Response.json({ message: { content: 'stale ok' } }))
+  assert.deepEqual(await pending, { answer: 'stale ok' })
+  assert.equal(breaker.cooldownRemaining('b'), 15_000)
+
+  // 6. Fallback re-checks availability right before dispatch (including cooldowns opened during record/compile).
+  const fbBreaker = new RouteBreaker({ threshold: 1, cooldownMs: 30_000, now: () => clock, random: () => 0.5 })
+  const fbHit: string[] = []
+  const fbDecide = gateway('route:local', {
+    ...ignoreUsage, route, breaker: fbBreaker,
+    async record(attempts) {
+      if (attempts.at(-1)?.model === 'b' && attempts.at(-1)?.outcome === 'started') {
+        fbBreaker.recordBusy('b', 10_000)
+      }
+    },
+  }, async (_url, init) => {
+    const { model } = JSON.parse(String(init?.body))
+    fbHit.push(model)
+    if (model === 'a') return new Response(null, { status: 503 })
+    return Response.json({ message: { content: 'fallback-' + model } })
+  })
+  assert.deepEqual(await fbDecide(context), { answer: 'fallback-c' })
+  assert.deepEqual(fbHit, ['a', 'c'])
+  assert.equal(fbBreaker.cooldownRemaining('b'), 10_000)
+
+  // 7. When every candidate enters cooldown during record(), report the soonest pool retry time.
+  const allCoolBreaker = new RouteBreaker({ threshold: 1, cooldownMs: 30_000, now: () => clock, random: () => 0.5 })
+  const twoRoute = ['a', 'b'].map(model => ({ model, tools: true }))
+  const allCoolDecide = gateway('route:local', {
+    ...ignoreUsage, route: twoRoute, breaker: allCoolBreaker,
+    async record(attempts) {
+      const current = attempts.at(-1)
+      if (current?.outcome === 'started') {
+        allCoolBreaker.recordBusy(current.model, current.model === 'a' ? 20_000 : 5_000)
+      }
+    },
+  }, async () => assert.fail('no HTTP request should be sent when all candidates cool during record'))
+  await assert.rejects(allCoolDecide(context), (err: unknown) =>
+    err instanceof RouteCoolingError && err.retryAfterMs === 5_000)
 })

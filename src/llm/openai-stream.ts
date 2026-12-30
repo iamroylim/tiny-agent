@@ -4,7 +4,13 @@ import { argumentLimit, modelTextLimit, modelTextChunks, parseModelJson } from '
 const tokenCount = z.number().int().nonnegative().optional().catch(undefined)
 export const openAIUsage = z.object({
   prompt_tokens: tokenCount, completion_tokens: tokenCount, total_tokens: tokenCount,
+  prompt_tokens_details: z.object({ cached_tokens: tokenCount }).optional().catch(undefined),
+  cache_read_input_tokens: tokenCount,
 }).optional().catch(undefined)
+
+export function extractCachedTokens(usage: z.infer<typeof openAIUsage>): number | undefined {
+  return usage?.prompt_tokens_details?.cached_tokens ?? usage?.cache_read_input_tokens
+}
 
 const toolDelta = z.object({
   index: z.literal(0),
@@ -25,12 +31,12 @@ const frame = z.object({
   error: z.null().optional(),
 })
 
-async function* events(res: Response, signal: AbortSignal) {
+async function* events(res: Response, signal: AbortSignal, onChunk?: () => void) {
   let pending = ''
   let skipLineFeed = false
   let type = ''
   let data: string[] = []
-  for await (const text of modelTextChunks(res, signal)) {
+  for await (const text of modelTextChunks(res, signal, onChunk)) {
     if (!text) continue
     // A CR ends the line even when the optional LF arrives in a later chunk.
     const chunk = skipLineFeed && text.startsWith('\n') ? text.slice(1) : text
@@ -59,13 +65,13 @@ async function* events(res: Response, signal: AbortSignal) {
 type Tool = { id: string, type?: 'function', function: { name: string, arguments: string } }
 
 export async function readOpenAIStream(
-  res: Response, delta: (chunk: string) => void, signal: AbortSignal, sample?: (value: unknown) => void,
+  res: Response, delta: (chunk: string) => void, signal: AbortSignal, sample?: (value: unknown) => void, onChunk?: () => void,
 ) {
   let content = ''
   let finishReason: string | undefined
   let tool: Tool | undefined
   let usage: unknown
-  for await (const event of events(res, signal)) {
+  for await (const event of events(res, signal, onChunk)) {
     signal.throwIfAborted()
     if (event.type === 'error') throw new Error('OpenAI-compatible stream error.')
     if (event.data.trim() === '[DONE]') {

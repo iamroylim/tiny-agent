@@ -106,15 +106,18 @@ function changes(r) {
 
 function usageMarkup(run,row,r) {
   const routes = (row.routes ?? []).map(route => `<li><code>${esc(route.model)}</code> · ${esc(nameOf(attemptOutcomes,route.outcome))}
-    ${Number.isFinite(route.ms) ? ' · '+number(route.ms)+' ms' : ''}</li>`).join('')
+    ${Number.isFinite(route.ms) ? ' · '+number(route.ms)+' ms' : ''}${Number.isFinite(route.retryAfterMs) ? ' · Retry-After '+number(route.retryAfterMs)+' ms' : ''}</li>`).join('')
+  const cacheRate = row.cached_tokens != null && row.input_tokens > 0
+    ? ` (${Math.round(row.cached_tokens / row.input_tokens * 100)}%)` : ''
   return `<dl class="cx-metrics">
     ${metric('模型回报 · 输入 Token',number(row.input_tokens))}${metric('模型回报 · 输出 Token',number(row.output_tokens))}
+    ${row.cached_tokens != null ? metric('模型回报 · 缓存命中 Token',number(row.cached_tokens)+cacheRate) : ''}
     ${r?.summaryUsage ? metric('摘要请求 · 输入 / 输出 Token',number(r.summaryUsage.input)+' / '+number(r.summaryUsage.output)) : ''}
     ${metric('编译协议',r?.protocol ?? '—')}${metric('计数器',r?.tokenizer ?? '—')}
   </dl>
   <p class="muted">${run.model === 'offline'
     ? '本条来自离线练习脚本，未请求对话模型。'
-    : '模型用量来自实际响应。“—”表示未记录。模型模板与应用计数器可能不同。'} 本接口未记录模型端缓存命中。</p>
+    : '模型用量来自实际响应。“—”表示未记录。模型模板与应用计数器可能不同。'}${row.cached_tokens == null ? ' 上游响应未返回缓存命中统计。' : ''}</p>
   ${routes ? disclosure('模型路由尝试',`<ol class="cx-routes">${routes}</ol>
     <p class="muted">同一步只保存最后写入的编译快照。路由尝试可在 Trace 查看。</p>`) : ''}`
 }
@@ -224,7 +227,7 @@ function renderRun(root, run, api, shared) {
     try {
       const data = await api('/runs/'+runPath+'/context/'+encodeURIComponent(row.step))
       if (ticket !== request) return
-      snapshotOutput = render(data.report ?? row.context_report,{...row,input_tokens:data.input,output_tokens:data.output})
+      snapshotOutput = render(data.report ?? row.context_report,{...row,input_tokens:data.input,output_tokens:data.output,cached_tokens:data.cached ?? row.cached_tokens})
       snapshotOutput.innerHTML = snapshotMarkup(run,row,data)
     } catch (error) {
       if (ticket === request) snapshotOutput.innerHTML = empty('无法读取消息快照。'+error.message)

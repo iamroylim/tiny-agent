@@ -1,7 +1,7 @@
 import { debugSources, debugView, debugCommand } from '../observability/debug.ts'
 import { inspectRun, inspectGuidance } from '../observability/inspection.ts'
 import { flowView } from '../observability/flow.ts'
-import { localOrigin } from '../llm/gateway.ts'
+import { modelFetch, ollamaEndpoint } from '../llm/gateway.ts'
 import { projectDownload, projectFilesSchema } from '../domains/project/files.ts'
 import { shellAvailable } from '../sandbox/index.ts'
 import { previewBudget } from '../observability/context-lab.ts'
@@ -123,8 +123,8 @@ export function control(services: Services, model: string) {
         try {
           routeFor(model,true)
           if (agentReady && !model.startsWith('openai:') && !model.startsWith('route:')) {
-            const origin = localOrigin(process.env.OLLAMA_BASE_URL ?? 'http://127.0.0.1:11434')
-            const response = await fetch(origin+'/api/show',{method:'POST',headers:{'Content-Type':'application/json'},
+            const url = ollamaEndpoint(process.env.OLLAMA_BASE_URL ?? 'http://127.0.0.1:11434', '/api/show')
+            const response = await modelFetch(url,{method:'POST',headers:{'Content-Type':'application/json'},
               body:JSON.stringify({model}),signal:AbortSignal.timeout(2500),redirect:'error'})
             agentReady = response.ok
             await response.body?.cancel()
@@ -214,11 +214,11 @@ export function control(services: Services, model: string) {
       if (get && detail) {
         const id = z.uuid().parse(detail[1])
         const step = z.coerce.number().int().positive().max(100000).parse(detail[2])
-        const {rows:[row]} = await db.query(`SELECT context_report,context_key,context_payload,input_tokens,output_tokens
+        const {rows:[row]} = await db.query(`SELECT context_report,context_key,context_payload,input_tokens,output_tokens,cached_tokens
           FROM tiny_dispatches WHERE run_id=$1 AND step=$2`,[id,step])
         const payload = row && await readContext(objects,row)
         if (!payload) return json(404,{error:'此步没有可查看的上下文'})
-        return json(200,{...payload,report:row.context_report,input:row.input_tokens,output:row.output_tokens})
+        return json(200,{...payload,report:row.context_report,input:row.input_tokens,output:row.output_tokens,cached:row.cached_tokens})
       }
       const match = path.match(/^\/runs\/([^/]+)(?:\/(approve|cancel|events|pause|resume|step|undo|files|download|flow))?$/)
       if (!match) return json(404, { error: '未知接口' })
@@ -280,7 +280,7 @@ export function control(services: Services, model: string) {
       const session = current && { id:current.id, revision:current.revision, head:current.head, active:current.active,
         history:current.base.history, source:mode !== 'exercise' ? '' : current.head === id ? source : await baseSource(objects,current.base).catch(storageFailure) }
       const events = (await db.query('SELECT seq,kind,detail,at FROM tiny_events WHERE run_id=$1 ORDER BY seq', [id])).rows
-      const usage = (await db.query('SELECT step,input_tokens,output_tokens,outcome,routes,context_report FROM tiny_dispatches WHERE run_id=$1 ORDER BY step', [id])).rows
+      const usage = (await db.query('SELECT step,input_tokens,output_tokens,cached_tokens,outcome,routes,context_report FROM tiny_dispatches WHERE run_id=$1 ORDER BY step', [id])).rows
       const runtime = effectiveSettings(job.context)
       const booking = mode === 'personal' && (await db.query(
         'SELECT id,title,starts_at AS start,ends_at AS "end" FROM tiny_personal_calendar WHERE run_id=$1',[id])).rows[0]

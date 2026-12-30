@@ -16,13 +16,69 @@ export type ModelWire = { provider: Provider, model: string } & (
 )
 
 export type ModelWireHook = (packet: ModelWire) => Promise<void>
+export type ModelTimeouts = { ttftMs?: number, idleMs?: number, totalMs?: number }
+
+function envMs(name: string, fallback: number): number {
+  const raw = process.env[name]
+  if (!raw) return fallback
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 10 ? Math.floor(n) : fallback
+}
+
+export function resolveTimeouts(override?: ModelTimeouts) {
+  const pick = (v: number | undefined, envName: string, fallback: number) =>
+    v !== undefined && Number.isFinite(v) && v >= 10 ? Math.floor(v) : envMs(envName, fallback)
+  return {
+    ttftMs: pick(override?.ttftMs, 'TINY_LLM_TTFT_MS', 30_000),
+    idleMs: pick(override?.idleMs, 'TINY_LLM_IDLE_MS', 15_000),
+    totalMs: pick(override?.totalMs, 'TINY_LLM_TIMEOUT_MS', 300_000),
+  }
+}
+
+function createAttemptTimeout(parent: AbortSignal | undefined, timeouts?: ModelTimeouts) {
+  const { ttftMs, idleMs, totalMs } = resolveTimeouts(timeouts)
+  const ctrl = new AbortController()
+  const totalTimer = setTimeout(() => ctrl.abort(new DOMException('Model total timeout.', 'TimeoutError')), totalMs)
+  let phaseTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(
+    () => ctrl.abort(new DOMException('Model TTFT timeout.', 'TimeoutError')), ttftMs,
+  )
+  const signal = parent ? AbortSignal.any([parent, ctrl.signal]) : ctrl.signal
+  return {
+    signal,
+    touch() {
+      if (ctrl.signal.aborted) return
+      clearTimeout(phaseTimer)
+      phaseTimer = setTimeout(() => ctrl.abort(new DOMException('Model stream idle timeout.', 'TimeoutError')), idleMs)
+    },
+    clear() {
+      clearTimeout(totalTimer)
+      clearTimeout(phaseTimer)
+    },
+  }
+}
 
 export async function requestModel(
   request: typeof fetch, url: string, init: RequestInit & { body: string },
   provider: Provider, model: string, wire: ModelWireHook | undefined,
-  read: (res: Response, sample?: { format: WireFormat, frame: (value: unknown) => void }) => ReturnType<Decide>,
+  read: (res: Response, sample?: { format: WireFormat, frame: (value: unknown) => void },
+    signal?: AbortSignal, onChunk?: () => void) => ReturnType<Decide>,
+  timeouts?: ModelTimeouts,
 ): ReturnType<Decide> {
-  if (!wire) return read(await request(url, init))
+  if (!wire) {
+    init.signal?.throwIfAborted()
+    const guard = createAttemptTimeout(init.signal ?? undefined, timeouts)
+    let response: Response | undefined
+    try {
+      const res = await request(url, { ...init, signal: guard.signal })
+      response = res
+      return await read(res, undefined, guard.signal, guard.touch)
+    } catch (error) {
+      if (response && !response.bodyUsed) void response.body?.cancel().catch(() => {})
+      throw guard.signal.aborted ? guard.signal.reason : error
+    } finally {
+      guard.clear()
+    }
+  }
 
   const emit = async (packet: ModelWire) => {
     try { await wire(packet) } catch { /* The observer cannot fail a model attempt. */ }
@@ -46,14 +102,20 @@ export async function requestModel(
     },
   }
   await emit({ kind: 'request', provider, model, body: JSON.parse(init.body) })
+  init.signal?.throwIfAborted()
+  const guard = createAttemptTimeout(init.signal ?? undefined, timeouts)
+  let response: Response | undefined
   try {
-    const res = await request(url, init)
+    const res = await request(url, { ...init, signal: guard.signal })
+    response = res
     http = res.status
-    return await read(res, sample)
+    return await read(res, sample, guard.signal, guard.touch)
   } catch (error) {
+    if (response && !response.bodyUsed) void response.body?.cancel().catch(() => {})
     sample.format = 'error'
-    throw error
+    throw guard.signal.aborted ? guard.signal.reason : error
   } finally {
+    guard.clear()
     // A consumer may mutate a packet. Keep nested tool arguments owned by the decision.
     await emit({ kind: 'response', provider, model, http, format: sample.format,
       frames: structuredClone([...first, ...last]), omitted })
@@ -85,7 +147,7 @@ export function parseModelJson(text: string): unknown {
   try { return JSON.parse(text) } catch { return undefined }
 }
 
-export async function* modelTextChunks(res: Response, signal?: AbortSignal) {
+export async function* modelTextChunks(res: Response, signal?: AbortSignal, onChunk?: () => void) {
   if (!res.body) throw new Error('Model response has no body.')
   const reader = res.body.getReader()
   const decoder = new TextDecoder('utf-8', { fatal: true })
@@ -98,6 +160,7 @@ export async function* modelTextChunks(res: Response, signal?: AbortSignal) {
       const chunk = await reader.read()
       signal?.throwIfAborted()
       if (chunk.done) break
+      if (chunk.value.byteLength > 0) onChunk?.()
       bytes += chunk.value.byteLength
       if (bytes > 1024 * 1024) throw new Error('Model response too large.')
       yield decoder.decode(chunk.value, { stream: true })
@@ -110,15 +173,15 @@ export async function* modelTextChunks(res: Response, signal?: AbortSignal) {
   }
 }
 
-export async function readModelJson(res: Response, signal?: AbortSignal) {
+export async function readModelJson(res: Response, signal?: AbortSignal, onChunk?: () => void) {
   let text = ''
-  for await (const chunk of modelTextChunks(res, signal)) text += chunk
+  for await (const chunk of modelTextChunks(res, signal, onChunk)) text += chunk
   return parseModelJson(text)
 }
 
-async function* streamLines(res: Response, signal: AbortSignal) {
+async function* streamLines(res: Response, signal: AbortSignal, onChunk?: () => void) {
   let pending = ''
-  for await (const chunk of modelTextChunks(res,signal)) {
+  for await (const chunk of modelTextChunks(res, signal, onChunk)) {
     const [first, ...lines] = chunk.split('\n')
     pending += first
     if (!lines.length) continue
@@ -130,11 +193,11 @@ async function* streamLines(res: Response, signal: AbortSignal) {
 }
 
 async function readOllamaStream(
-  res: Response, delta: (chunk: string) => void, signal: AbortSignal, sample?: (value: unknown) => void,
+  res: Response, delta: (chunk: string) => void, signal: AbortSignal, sample?: (value: unknown) => void, onChunk?: () => void,
 ): Promise<z.infer<typeof response>> {
   let content = ''
   const tool_calls: NonNullable<z.infer<typeof message>['tool_calls']> = []
-  for await (const line of streamLines(res,signal)) {
+  for await (const line of streamLines(res, signal, onChunk)) {
     signal.throwIfAborted()
     if (!line.trim()) continue
     const parsed = frame.safeParse(parseModelJson(line))
@@ -160,27 +223,27 @@ async function readOllamaStream(
 export function ollama(
   model: string, request: typeof fetch = fetch,
   usage?: (counts: { input: number | null, output: number | null }) => void,
-  endpoint = 'http://127.0.0.1:11434',
-  hooks: ContextHooks & { plain?: boolean, delta?: (chunk: string) => void, wire?: ModelWireHook } = {},
+  endpoint = 'http://127.0.0.1:11434/api/chat',
+  hooks: ContextHooks & { plain?: boolean, delta?: (chunk: string) => void, wire?: ModelWireHook, timeouts?: ModelTimeouts } = {},
 ): Decide {
   return async context => {
-    const {plain,delta,signal,wire} = hooks
+    const {plain,delta,signal,wire,timeouts} = hooks
     const compiled = plain ? null : await compile(context,modelTools(context.enabledTools,context.project,!!context.personal),'ollama',hooks)
     const messages = compiled?.messages ?? [{ role: 'user', content: context.task }]
     const options = compiled && { ...(model === 'qwen3:4b-instruct' ? {temperature:0.1} : {}), num_ctx:compiled.report.window,num_predict:compiled.report.outputReserve }
-    const timeout = AbortSignal.timeout(120_000)
-    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
-    requestSignal.throwIfAborted()
-    return requestModel(request, new URL('/api/chat', endpoint).href, {
+    signal?.throwIfAborted()
+    const targetUrl = endpoint.endsWith('/api/chat') ? endpoint : new URL('/api/chat', endpoint).href
+    return requestModel(request, targetUrl, {
       method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, messages, tools:compiled?.tools, options:options ?? undefined, stream: Boolean(delta) }), signal: requestSignal,
-    }, 'ollama', model, wire, async (res, sample) => {
+      body: JSON.stringify({ model, messages, tools:compiled?.tools, options:options ?? undefined, stream: Boolean(delta) }), signal,
+    }, 'ollama', model, wire, async (res, sample, attemptSignal, onChunk) => {
+      const activeSignal = attemptSignal ?? signal!
       if (!res.ok) throw new Error('Ollama HTTP ' + res.status)
       const ndjson = delta && res.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json'
       if (sample) sample.format = ndjson ? 'ndjson' : 'json'
-      const parsed = ndjson ? await readOllamaStream(res, delta, requestSignal, sample?.frame)
-        : response.safeParse(await readModelJson(res, requestSignal)).data
-      requestSignal.throwIfAborted()
+      const parsed = ndjson ? await readOllamaStream(res, delta, activeSignal, sample?.frame, onChunk)
+        : response.safeParse(await readModelJson(res, activeSignal, onChunk)).data
+      activeSignal.throwIfAborted()
       if (!parsed) throw new Error('Expected text or one structured Ollama tool call.')
       if (!ndjson) sample?.frame(parsed)
       const { message: { content = '', tool_calls }, prompt_eval_count, eval_count } = parsed
@@ -194,7 +257,7 @@ export function ollama(
       }
       if (!content.trim()) throw new Error('Model returned an empty response.')
       return { answer: content }
-    })
+    }, timeouts)
   }
 }
 

@@ -11,7 +11,7 @@ type Attempt = {
 }
 type RunEvent = { seq: number, kind: string, detail: string, at: string }
 type Dispatch = {
-  step: number, outcome: string, input_tokens: number | null, output_tokens: number | null
+  step: number, outcome: string, input_tokens: number | null, output_tokens: number | null, cached_tokens: number | null
   context_key: string | null, inline_context: boolean
 }
 type ObjectRow = { key: string, epoch: number, created_at: string }
@@ -123,7 +123,7 @@ export async function flowView({ db, objects, bus, backend }: Services, id: stri
         FROM tiny_attempts WHERE run_id=r.id ORDER BY epoch DESC LIMIT ${limits.attempts + 1}
       ) a) AS attempts,
       ARRAY(SELECT row_to_json(d) FROM (
-        SELECT step, outcome, input_tokens, output_tokens, context_key, context_payload IS NOT NULL AS inline_context
+        SELECT step, outcome, input_tokens, output_tokens, cached_tokens, context_key, context_payload IS NOT NULL AS inline_context
         FROM tiny_dispatches WHERE run_id=r.id ORDER BY step DESC LIMIT ${limits.steps + 1}
       ) d) AS dispatches,
       ARRAY(SELECT row_to_json(e) FROM (
@@ -163,6 +163,7 @@ export async function flowView({ db, objects, bus, backend }: Services, id: stri
   })
   const dispatches = run.dispatches.slice(0, limits.steps).reverse().map(row => ({
     step: row.step, outcome: preview(row.outcome, 50), input: row.input_tokens, output: row.output_tokens,
+    cached: row.cached_tokens,
     contextKey: key(row.context_key, run.id), context: row.context_key ? 'object' : row.inline_context ? 'pg' : 'missing',
   }))
   const active = key(run.snapshot, run.id)
