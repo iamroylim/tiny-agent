@@ -1,13 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { Agent as HttpAgent, request as httpRequest } from 'node:http'
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https'
-import { withAbort, type Objects } from './objects.ts'
+import { withAbort, type ObjectStore } from './object-store.ts'
 
-type Client = {
+type OssClient = {
   getBucketVersioning(bucket: string): Promise<{ status: number, versionStatus?: string }>
-  put(key: string, body: Buffer, options: { headers: Record<string, string>, signal?: AbortSignal }): Promise<unknown>
-  get(key: string, options?: { signal?: AbortSignal }): Promise<{ content?: unknown }>
-  delete(key: string, options?: { signal?: AbortSignal }): Promise<unknown>
+  put(objectPath: string, body: Buffer, options: { headers: Record<string, string>, signal?: AbortSignal }): Promise<unknown>
+  get(objectPath: string, options?: { signal?: AbortSignal }): Promise<{ content?: unknown }>
+  delete(objectPath: string, options?: { signal?: AbortSignal }): Promise<unknown>
 }
 
 type OssHooks = {
@@ -86,7 +86,7 @@ export function createAbortableOssTransport() {
 }
 
 // Native OSS ignores forbid-overwrite on versioned and suspended buckets.
-export async function ossObjects(client: Client, bucket: string, hooks?: OssHooks): Promise<Objects> {
+export async function wrapOssClient(client: OssClient, bucket: string, hooks?: OssHooks): Promise<ObjectStore> {
   const { status, versionStatus } = await client.getBucketVersioning(bucket)
   if (status !== 200 || versionStatus !== undefined) throw new Error('OSS requires a never-versioned bucket.')
   const run = <T>(signal: AbortSignal | undefined, fn: () => Promise<T>) => {
@@ -94,19 +94,19 @@ export async function ossObjects(client: Client, bucket: string, hooks?: OssHook
     return withAbort(exec(), signal)
   }
   return {
-    async put(key, body, signal) {
-      await run(signal, () => client.put(key, body, {
+    async put(objectPath, body, signal) {
+      await run(signal, () => client.put(objectPath, body, {
         headers: { 'x-oss-forbid-overwrite': 'true', 'Content-Type': 'application/octet-stream' },
         ...(signal ? { signal } : {}),
       }))
     },
-    async get(key, signal) {
-      const { content } = await run(signal, () => client.get(key, signal ? { signal } : undefined))
+    async get(objectPath, signal) {
+      const { content } = await run(signal, () => client.get(objectPath, signal ? { signal } : undefined))
       if (!Buffer.isBuffer(content)) throw new Error('Invalid OSS object.')
       return content
     },
-    async remove(key, signal) {
-      await run(signal, () => client.delete(key, signal ? { signal } : undefined))
+    async remove(objectPath, signal) {
+      await run(signal, () => client.delete(objectPath, signal ? { signal } : undefined))
     },
     close() {
       hooks?.onClose?.()
@@ -114,7 +114,13 @@ export async function ossObjects(client: Client, bucket: string, hooks?: OssHook
   }
 }
 
-export async function aliyun(region: string, bucket: string, accessKeyId: string, accessKeySecret: string, stsToken?: string) {
+export async function createOssObjectStore(
+  region: string,
+  bucket: string,
+  accessKeyId: string,
+  accessKeySecret: string,
+  stsToken?: string,
+) {
   if (!/^oss-[a-z0-9-]+$/.test(region)) throw new Error('Expected a region such as oss-cn-hangzhou.')
   const { default: OSS } = await import('ali-oss')
   const transport = createAbortableOssTransport()
@@ -128,7 +134,7 @@ export async function aliyun(region: string, bucket: string, accessKeyId: string
   const client = new OSS(options as unknown as ConstructorParameters<typeof OSS>[0])
   // The SDK implements getBucketVersioning, which the external type declarations omit.
   try {
-    return await ossObjects(client as typeof client & Client, bucket, {
+    return await wrapOssClient(client as typeof client & OssClient, bucket, {
       runWithSignal: transport.runWithSignal,
       onClose: transport.close,
     })

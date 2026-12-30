@@ -64,17 +64,17 @@ test('Ollama contract exposes only skill descriptions, then sends complete tool 
     return Response.json({ message: { content: 'done' } })
   }
   const choose = ollama('test', fetchStub)
-  const initial = { task: 'fix', memory: 'JS only', turns: [] }
+  const initial = { task: 'fix', sharedNote: 'JS only', toolHistory: [] }
   const call = await choose(initial)
   assert.ok('name' in call)
   const result = await execute(call)
-  assert.deepEqual(await choose({ ...initial, turns: [{ id: 'r/1', call, result }] }), { answer: 'done' })
+  assert.deepEqual(await choose({ ...initial, toolHistory: [{ id: 'r/1', call, result }] }), { answer: 'done' })
 })
 
 test('multiple calls or malformed responses never dispatch a partial edit', async () => {
   const call = { function: { name: 'edit_file', arguments: {} } }
   const choose = ollama('test', async () => Response.json({ message: { tool_calls: [call, call] } }))
-  await assert.rejects(choose({ task: 'test', memory: '', turns: [] }), /one structured/)
+  await assert.rejects(choose({ task: 'test', sharedNote: '', toolHistory: [] }), /one structured/)
 })
 
 test('approval interruption propagates and invalid Unicode cannot reach approval', async t => {

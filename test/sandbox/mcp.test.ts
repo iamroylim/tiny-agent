@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { checkJS } from '../../src/sandbox/mcp.ts'
+import { checkJS } from '../../src/sandbox/js-check-client.ts'
 
 test('checks a function and a boolean over real MCP stdio', async () => {
   const source = 'function sum(a, b) { return a + b }'

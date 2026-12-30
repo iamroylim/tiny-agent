@@ -1,4 +1,4 @@
-import type { BudgetPolicy } from '../control/settings.ts'
+import type { BudgetPolicy } from '../infra/settings.ts'
 import type { Usage } from '../llm/gateway.ts'
 import type { BudgetUsage } from './runtime.ts'
 

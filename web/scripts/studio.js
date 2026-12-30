@@ -22,23 +22,21 @@ async function api(path, body, headers, signal) {
   return data
 }
 
-let health, personalPage
 function showModelState(state) {
-  health=state
-  document.querySelector('.rail a[href="#personal"]').hidden=!state.personal
-  $('connection').dataset.agentReady=String(!!state.agentReady)
-  $('connection').classList.toggle('unavailable',!state.agentReady)
-  personalPage?.setModelState(state)
-  window.dispatchEvent(new CustomEvent('modelstate',{detail:state}))
+  $('connection').dataset.modelReady = String(!!state.modelReady)
+  $('connection').classList.toggle('unavailable', !state.modelReady)
+  window.dispatchEvent(new CustomEvent('modelstate', { detail: state }))
 }
 async function system() {
   try {
     const h = await api('/health')
-    $('connection').textContent = h.model === 'offline' ? '未配置模型' : h.model + (h.agentReady ? '' : ' · 不可用')
+    $('connection').textContent = h.model === 'mock' ? '未配置模型' : h.model + (h.modelReady ? '' : ' · 不可用')
     showModelState(h)
-    $('infra').textContent = h.database === 'lab' ? 'PGlite · 本地文件\n'+(h.redis?'Redis 在线':'单机实验室') :
-      'PostgreSQL · ' + (h.database==='oss'?'OSS':'S3') + '\nRedis ' + (h.redis ? '在线' : '降级 · PG 扫描')
-  } catch { $('connection').textContent = '服务离线'; showModelState({agentReady:false}) }
+    const storeLabel = h.objectStore === 'oss' ? 'OSS' : h.objectStore === 's3' ? 'S3' : '本地文件'
+    $('infra').textContent = h.database === 'pglite'
+      ? 'PGlite · ' + storeLabel + '\n' + (h.redis ? 'Redis 在线' : '本地开发模式')
+      : 'PostgreSQL · ' + storeLabel + '\nRedis ' + (h.redis ? '在线' : '降级 · PG 扫描')
+  } catch { $('connection').textContent = '服务离线'; showModelState({ modelReady: false }) }
 }
 
 async function traces(view, id) {
@@ -146,44 +144,39 @@ function markPage(section) {
 }
 async function navigate() {
   dispose?.()
-  dispose=undefined
-  personalPage=undefined
-  const [route,id,tab]=location.hash.slice(1).split('/')
-  const part=route==='context'?'flow':route
-  const pages={debug:async (view,id)=>{
-    const {debugPanel}=await import('./debugger.js')
-    if (view.isConnected) {
-      const cleanup=await debugPanel(view,api,id)
-      if (view.isConnected) dispose=cleanup
-      else cleanup?.()
-    }
-  },flow:(view,id)=>flowPanel(view,api,id,route==='context'?'context':tab),
-    learn:(view,id)=>guidePanel(view,api,id),traces,eval:evaluations,library,memory:view=>memoryPanel(view,api),runtime:view=>runtimePanel(view,api),
-    personal:async view=>{
-      const {personalPanel}=await import('./personal.js')
-      if (!view.isConnected) return
-      if (!document.getElementById('personal-style')) document.head.append(Object.assign(document.createElement('link'),
-        {id:'personal-style',rel:'stylesheet',href:'/personal.css'}))
-      personalPage=personalPanel(view,(path,body,headers)=>api(path,body,headers,AbortSignal.timeout(10000)))
-      dispose=personalPage.dispose
-      personalPage.setModelState(health)
-      return personalPage.refresh()
-    }}
-  const section=Object.hasOwn(pages,part)?part:'runs'
-  markPage(part==='exercise'?'exercise':section)
-  const runs=section==='runs'
-  $('workbench').hidden=!runs;root.hidden=runs
-  $('reconnect').textContent=runs?'刷新并重连':'刷新'
+  dispose = undefined
+  const [route, id, tab] = location.hash.slice(1).split('/')
+  const part = route === 'context' ? 'flow' : route
+  const pages = {
+    debug: async (view, id) => {
+      const { debugPanel } = await import('./debugger.js')
+      if (view.isConnected) {
+        const cleanup = await debugPanel(view, api, id)
+        if (view.isConnected) dispose = cleanup
+        else cleanup?.()
+      }
+    },
+    flow: (view, id) => flowPanel(view, api, id, route === 'context' ? 'context' : tab),
+    learn: (view, id) => guidePanel(view, api, id),
+    traces,
+    eval: evaluations,
+    library,
+    memory: view => memoryPanel(view, api),
+    runtime: view => runtimePanel(view, api),
+  }
+  const section = Object.hasOwn(pages, part) ? part : 'runs'
+  markPage(part === 'demo' || part === 'exercise' ? 'demo' : section)
+  const runs = section === 'runs'
+  $('workbench').hidden = !runs; root.hidden = runs
+  $('reconnect').textContent = runs ? '刷新并重连' : '刷新'
   if (runs) { root.replaceChildren(); return }
-  const view=document.createElement('div')
+  const view = document.createElement('div')
   root.replaceChildren(view)
-  try { await pages[section](view,id) } catch (e) {view.textContent='读取失败 · '+e.message}
+  try { await pages[section](view, id) } catch (e) { view.textContent = '读取失败 · ' + e.message }
 }
-window.addEventListener('hashchange',navigate)
-window.addEventListener('personalrun',()=>markPage('personal'))
-$('reconnect').addEventListener('click',()=>{
+window.addEventListener('hashchange', navigate)
+$('reconnect').addEventListener('click', () => {
   void system()
-  if(personalPage) void personalPage.refresh()
-  else if(!root.hidden) void navigate()
+  if (!root.hidden) void navigate()
 })
 void system(); void navigate()

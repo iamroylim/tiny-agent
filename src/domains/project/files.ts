@@ -2,9 +2,9 @@ import { fileLimit, fileBytes, projectBytes, pathBytes, isProjectPath, isFilePat
 import { createHash } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
 import { z } from 'zod'
-import { checkJS, outputLimit as checkOutputLimit } from '../../sandbox/mcp.ts'
+import { checkJS, outputLimit as checkOutputLimit } from '../../sandbox/js-check-client.ts'
 import { runProjectCheck } from '../../sandbox/project-check.ts'
-import type { Call, Result } from '../../core/runtime.ts'
+import type { ToolCall, ToolResult } from '../../core/runtime.ts'
 
 export type ProjectFiles = Record<string, string>
 
@@ -104,7 +104,7 @@ function readSource(files: ProjectFiles, path: string) {
   return files[path]
 }
 
-function candidateChange(files: ProjectFiles, call: Call): { change: Change, files: ProjectFiles } {
+function candidateChange(files: ProjectFiles, call: ToolCall): { change: Change, files: ProjectFiles } {
   let change: Change
   let nextFiles: ProjectFiles
   if (call.name === 'edit_file') {
@@ -149,7 +149,7 @@ function errorText(error: unknown) {
   return 'Project tool failed.'
 }
 
-export function proposeChange(files: ProjectFiles, call: Call): Change | { error: string } {
+export function proposeChange(files: ProjectFiles, call: ToolCall): Change | { error: string } {
   try {
     return candidateChange(validateProject(files), call).change
   } catch (error) {
@@ -157,7 +157,7 @@ export function proposeChange(files: ProjectFiles, call: Call): Change | { error
   }
 }
 
-export function applyApprovedChange(files: ProjectFiles, call: Call): ProjectFiles {
+export function applyApprovedChange(files: ProjectFiles, call: ToolCall): ProjectFiles {
   return candidateChange(validateProject(files), call).files
 }
 
@@ -347,10 +347,10 @@ function* findLines(files: ProjectFiles, paths: string[], query: string) {
 }
 
 export async function executeProjectTool(
-  files: ProjectFiles, call: Call, approved: boolean, signal?: AbortSignal, baseFiles?: ProjectFiles,
-): Promise<{ files: ProjectFiles, result: Result }> {
+  files: ProjectFiles, call: ToolCall, approved: boolean, signal?: AbortSignal, baseFiles?: ProjectFiles,
+): Promise<{ files: ProjectFiles, result: ToolResult }> {
   signal?.throwIfAborted()
-  const reply = (status: Result['status'], text: string) => ({ files, result: { status, text } })
+  const reply = (status: ToolResult['status'], text: string) => ({ files, result: { status, text } })
   try {
     validateProject(files)
     switch (call.name) {

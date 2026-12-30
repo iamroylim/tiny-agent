@@ -1,29 +1,34 @@
 import { z } from 'zod'
-import type { Decide } from '../core/runtime.ts'
+import type { AskModel } from '../core/runtime.ts'
 import { resolveTimeouts, type ModelTimeouts } from './model.ts'
 
 const candidates = z.array(z.strictObject({
   model: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_./:-]{0,119}$/)
-    .refine(m => m !== 'offline' && m !== 'openai:' && !m.startsWith('route:')),
+    .refine(m => m !== 'mock' && m !== 'openai:' && !m.startsWith('route:')),
   tools: z.boolean(),
   contextWindow: z.int().min(4096).max(1_048_576).optional(),
   maxOutputTokens: z.int().min(256).max(131_072).optional(),
-  tokenizer:z.enum(['o200k_base','cl100k_base','utf8']).optional(),
+  tokenizer: z.enum(['o200k_base', 'cl100k_base', 'utf8']).optional(),
   reasoningEffort: z.enum(['low', 'medium', 'high']).optional(),
   think: z.boolean().optional(),
   interleavedThinking: z.boolean().optional(),
   thinkTagMode: z.enum(['auto', 'off']).optional(),
 })).min(1).max(4).refine(list => new Set(list.map(c => c.model)).size === list.length)
 
-export type Route = z.infer<typeof candidates>
-export type RouteAttempt = {
-  model: string, provider: 'openai' | 'ollama', attempt: number,
-  outcome: 'started' | 'ok' | 'error' | 'aborted' | 'busy', http?: number, ms?: number,
-  retryAfterMs?: number, skipped?: string[],
+export type ModelRoute = z.infer<typeof candidates>
+export type RouteTry = {
+  model: string
+  provider: 'openai' | 'ollama'
+  tryNumber: number
+  outcome: 'started' | 'ok' | 'error' | 'aborted' | 'busy'
+  http?: number
+  ms?: number
+  retryAfterMs?: number
+  skipped?: string[]
 }
 
-export class NoRoute extends Error {
-  name = 'NoRoute'
+export class NoAvailableRouteError extends Error {
+  name = 'NoAvailableRouteError'
 }
 
 export class RouteCoolingError extends Error {
@@ -144,15 +149,15 @@ export class RouteBreaker {
     return delay
   }
 
-  select(list: Route, maxAttempts = 2): { selected: Route, skipped: string[], retryAfterMs: number } {
-    const healthy: Route = []
+  select(list: ModelRoute, maxTries = 2): { selected: ModelRoute, skipped: string[], retryAfterMs: number } {
+    const healthy: ModelRoute = []
     const skipped: string[] = []
     for (const candidate of list) {
       if (this.cooldownRemaining(candidate.model) > 0) {
         skipped.push(candidate.model)
       } else {
         healthy.push(candidate)
-        if (healthy.length === maxAttempts) break
+        if (healthy.length === maxTries) break
       }
     }
     if (healthy.length) return { selected: healthy, skipped, retryAfterMs: 0 }
@@ -161,8 +166,8 @@ export class RouteBreaker {
   }
 }
 
-// Only Control reads the deployment's catalogue. A queued run keeps its ordered list.
-export function routeFor(model: string, requireTools = false): Route | undefined {
+// Only the API Server reads the deployment's catalogue. A queued run keeps its ordered list.
+export function resolveModelRoute(model: string, requireTools = false): ModelRoute | undefined {
   if (!model.startsWith('route:')) return
   const name = model.slice(6)
   try {
@@ -172,66 +177,70 @@ export function routeFor(model: string, requireTools = false): Route | undefined
       if (parsed.success && (!requireTools || parsed.data.some(c => c.tools))) return parsed.data
     }
   } catch { /* Never include the raw deployment configuration in errors. */ }
-  throw new NoRoute('Invalid local model route.')
+  throw new NoAvailableRouteError('Invalid local model route.')
 }
 
-export type Routing = {
-  route?: Route
+export type RoutingHooks = {
+  route?: ModelRoute
   plain?: boolean
   signal?: AbortSignal
   breaker?: RouteBreaker
   timeouts?: ModelTimeouts
   onRequest?: () => void | Promise<void>
-  record?: (attempts: RouteAttempt[]) => Promise<void>
+  record?: (tries: RouteTry[]) => Promise<void>
 }
 
-export function routed(hooks: Routing, request: typeof fetch,
-  adapter: (model: string, signal: AbortSignal, send: typeof fetch) => Decide): Decide {
+export function createModelRouter(
+  hooks: RoutingHooks,
+  request: typeof fetch,
+  adapter: (model: string, signal: AbortSignal, send: typeof fetch) => AskModel,
+): AskModel {
   const list = candidates.safeParse(hooks.route)
   const pool = list.success ? list.data.filter(c => hooks.plain || c.tools) : []
   return async context => {
-    if (!pool.length) throw new NoRoute('No eligible local model.')
+    if (!pool.length) throw new NoAvailableRouteError('No eligible local model.')
     const deadline = AbortSignal.timeout(resolveTimeouts(hooks.timeouts).totalMs)
     const signal = hooks.signal ? AbortSignal.any([hooks.signal, deadline]) : deadline
-    const attempts: RouteAttempt[] = []
+    const tries: RouteTry[] = []
     const tried = new Set<string>()
-    let httpAttempts = 0
+    let httpTries = 0
     let lastError: unknown
     const minPoolCooldown = () => hooks.breaker
       ? Math.min(...pool.map(c => hooks.breaker!.cooldownRemaining(c.model)))
       : 0
-    while (httpAttempts < 2) {
+    while (httpTries < 2) {
       const remaining = pool.filter(c => !tried.has(c.model))
       if (!remaining.length) break
       const pick = hooks.breaker
         ? hooks.breaker.select(remaining, 1)
         : { selected: [remaining[0]], skipped: [] as string[], retryAfterMs: 0 }
       if (!pick.selected.length) {
-        if (httpAttempts === 0) throw new RouteCoolingError(minPoolCooldown())
+        if (httpTries === 0) throw new RouteCoolingError(minPoolCooldown())
         throw lastError ?? new RouteCoolingError(minPoolCooldown())
       }
       const { model } = pick.selected[0]
       tried.add(model)
       signal.throwIfAborted()
       let observedVersion = hooks.breaker?.snapshot(model)
-      const entry: RouteAttempt = {
-        model, provider: model.startsWith('openai:') ? 'openai' : 'ollama',
-        attempt: attempts.length + 1, outcome: 'started',
+      const entry: RouteTry = {
+        model,
+        provider: model.startsWith('openai:') ? 'openai' : 'ollama',
+        tryNumber: tries.length + 1,
+        outcome: 'started',
         ...(pick.skipped.length ? { skipped: pick.skipped } : {}),
       }
-      attempts.push(entry)
-      await hooks.record?.(attempts)
+      tries.push(entry)
+      await hooks.record?.(tries)
       const start = Date.now()
       let retryAfterHeader: string | null = null
       const send: typeof fetch = async (url, init) => {
-        // Re-check immediately before network dispatch in case a concurrent attempt opened cooldown during record/compile.
         const cooling = hooks.breaker?.cooldownRemaining(model) ?? 0
         if (cooling > 0) throw new RouteCoolingError(cooling)
         signal.throwIfAborted()
-        // Reserve the budget slot only after confirming the candidate will actually be dispatched.
+        // Reserve only requests that passed the last cooldown check.
         await hooks.onRequest?.()
         observedVersion = hooks.breaker?.snapshot(model)
-        httpAttempts++
+        httpTries++
         const res = await request(url, init)
         if (res.redirected) throw new Error('Model endpoint redirected.')
         entry.http = res.status
@@ -241,15 +250,14 @@ export function routed(hooks: Routing, request: typeof fetch,
       }
       try {
         signal.throwIfAborted()
-        const decision = await adapter(model, signal, send)(context)
+        const output = await adapter(model, signal, send)(context)
         signal.throwIfAborted()
         entry.outcome = 'ok'
         hooks.breaker?.recordSuccess(model, observedVersion)
-        return decision
+        return output
       } catch (error) {
         const cooledBeforeSend = error instanceof RouteCoolingError
         if (!cooledBeforeSend || lastError === undefined) lastError = error
-        // Only an explicit busy response can switch providers. A broken 200 stream may already be visible.
         const busy = entry.http === 429 || entry.http === 503
         entry.outcome = signal.aborted ? 'aborted' : (busy || cooledBeforeSend) ? 'busy' : 'error'
         if (busy) {
@@ -257,16 +265,16 @@ export function routed(hooks: Routing, request: typeof fetch,
           if (retryAfterMs !== undefined) entry.retryAfterMs = retryAfterMs
           hooks.breaker?.recordBusy(model, retryAfterMs)
         }
-        if (signal.aborted || (!busy && !cooledBeforeSend) || httpAttempts >= 2) throw error
+        if (signal.aborted || (!busy && !cooledBeforeSend) || httpTries >= 2) throw error
       } finally {
         entry.ms = Date.now() - start
-        await hooks.record?.(attempts)
+        await hooks.record?.(tries)
       }
     }
-    if (httpAttempts === 0 && lastError instanceof RouteCoolingError) {
+    if (httpTries === 0 && lastError instanceof RouteCoolingError) {
       throw new RouteCoolingError(minPoolCooldown())
     }
     if (lastError !== undefined) throw lastError
-    throw new NoRoute('No eligible local model.')
+    throw new NoAvailableRouteError('No eligible local model.')
   }
 }

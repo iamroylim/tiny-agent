@@ -7,7 +7,7 @@ const date = value => value ? exactTime.format(new Date(value)) : '—'
 const tabs = { messages:'Message 列表', worker:'Worker', sandbox:'沙箱', pg:'PG', redis:'Redis', oss:'OSS', window:'窗口' }
 const legacyTabs = { overview:'messages', objects:'oss', context:'window' }
 const statuses = {
-  queued:'排队中', running:'运行中', waiting:'待审批', paused:'已暂停', done:'已完成',
+  queued:'排队中', running:'运行中', waiting:'待审批', paused:'已暂停', requeued:'已重新入队', done:'已完成',
   failed:'失败', cancelled:'已取消', expired:'租约已到期', pending:'等待模型结果',
   answer:'模型已回答', call:'模型请求工具', repeat:'拦截重复调用', tool:'模型请求工具',
   ok:'成功', denied:'已拒绝', error:'出错', interrupted:'已中断',
@@ -39,18 +39,18 @@ function updateRegion(target, html) {
   if (scrollable) scrollable.scrollTop = scroll
 }
 
-function workerMarkup({run, worker, truncated}) {
-  const {current, leaseUntil, attempts} = worker
+function workerMarkup({ run, worker, truncated }) {
+  const { current, leaseExpiresAt, leases } = worker
   const summary = current ? facts([
-    ['当前 Worker',current.worker],['领取轮次',current.epoch],['租约截止',date(leaseUntil)],
+    ['当前 Worker', current.worker], ['租约版本', 'lease v' + current.lease_version], ['租约截止', date(leaseExpiresAt)],
   ]) : note(run.status === 'running' ? '任务仍为运行中，当前没有有效租约。' : '当前没有 Worker 持有租约。')
-  const history = attempts.map(a => evidence('attempt-' + a.epoch,
-    esc('第 ' + a.epoch + ' 次领取 · ' + a.worker + ' · ' + (current?.epoch === a.epoch ? '持有租约' :
-      a.epoch === run.epoch && a.outcome === 'running' ? '当前无有效租约' : status(a.outcome))),
-    facts([['领取时间',date(a.started_at)],['结束时间',date(a.ended_at)]]))).join('')
+  const history = leases.map(lease => evidence('lease-' + lease.lease_version,
+    esc('lease v' + lease.lease_version + ' · ' + lease.worker + ' · ' + (current?.lease_version === lease.lease_version ? '持有租约' :
+      lease.lease_version === run.leaseVersion && lease.outcome === 'running' ? '当前无有效租约' : status(lease.outcome))),
+    facts([['领取时间', date(lease.started_at)], ['结束时间', date(lease.ended_at)]]))).join('')
   return '<h2>Worker 租约</h2>' + summary + '<div class="flow-section"><h3>领取记录</h3>' +
     (history ? '<div class="flow-attempts flow-scroll">' + history + '</div>' : empty('本轮尚无 Worker 领取记录。')) +
-    (truncated.attempts ? note('显示最近 40 次领取。') : '') + '</div>'
+    (truncated.leases ? note('显示最近 40 次领取。') : '') + '</div>'
 }
 
 function messageList(messages, source) {
@@ -69,15 +69,15 @@ function currentMessages(data) {
     (data.messages.length ? messageList(data.messages,'run') : empty('本轮暂无已提交记录。'))
 }
 
-function stepEvidence(dispatch, payload, offline) {
-  const cachedNote = dispatch.cached != null ? ' · 缓存命中 ' + dispatch.cached.toLocaleString() + ' Token' : ''
-  const reasoningNote = dispatch.reasoning != null ? ' · 思考 ' + dispatch.reasoning.toLocaleString() + ' Token' : ''
-  const summary = note('留档：' + (stepLocations[dispatch.context] ?? '未知') + cachedNote + reasoningNote)
+function stepEvidence(stepRow, payload, mock) {
+  const cachedNote = stepRow.cached != null ? ' · 缓存命中 ' + stepRow.cached.toLocaleString() + ' Token' : ''
+  const reasoningNote = stepRow.reasoning != null ? ' · 思考 ' + stepRow.reasoning.toLocaleString() + ' Token' : ''
+  const summary = note('留档：' + (stepLocations[stepRow.context] ?? '未知') + cachedNote + reasoningNote)
   if (!payload) return summary + empty('此步还没有可查看的模型输入。')
-  const source = 'step-' + dispatch.step
+  const source = 'step-' + stepRow.step
   const messages = Array.isArray(payload.messages) ? payload.messages : []
   const tools = Array.isArray(payload.tools) ? payload.tools : []
-  return summary + note(offline ? '此步是离线练习，未请求对话模型。' :
+  return summary + note(mock ? '此步是离线练习（mock），未请求对话模型。' :
     '按请求顺序显示此步最后留存的输入。请求失败或尚未完成时，留档可能在模型收到之前写入。') +
     (messages.length ? messageList(messages.slice(0,120).map(m => ({
       role:m?.role, name:safeContextText(m?.name ?? m?.tool_name ?? '',120),
@@ -147,32 +147,32 @@ export async function flowPanel(view, api, id, initialTab) {
 
   async function showStep() {
     const output = find('step-detail')
-    const dispatch = data.dispatches.find(d => d.step === step) ?? data.dispatches.at(-1)
-    const offline = data.run.model === 'offline'
-    if (!dispatch) {
+    const stepRow = data.steps.find(d => d.step === step) ?? data.steps.at(-1)
+    const mock = data.run.model === 'mock'
+    if (!stepRow) {
       stepRequest = null
       return updateRegion(output, empty('Worker 计入模型决策后，可以在这里选择步骤。'))
     }
-    if (dispatch.context === 'missing') {
+    if (stepRow.context === 'missing') {
       stepRequest = null
-      return updateRegion(output, stepEvidence(dispatch))
+      return updateRegion(output, stepEvidence(stepRow))
     }
-    const key = JSON.stringify([selected,data.run.epoch,dispatch.step,dispatch.context,dispatch.contextKey,dispatch.outcome])
-    if (stepCache?.key === key && dispatch.outcome !== 'pending') {
+    const key = JSON.stringify([selected, data.run.leaseVersion, stepRow.step, stepRow.context, stepRow.modelInputPath, stepRow.outcome])
+    if (stepCache?.key === key && stepRow.outcome !== 'pending') {
       stepRequest = null
-      return updateRegion(output, stepEvidence(dispatch,stepCache.payload,offline))
+      return updateRegion(output, stepEvidence(stepRow, stepCache.payload, mock))
     }
     if (stepRequest?.key === key) return
-    const request = stepRequest = {key}
-    if (stepCache?.key !== key) updateRegion(output, empty('正在读取第 ' + dispatch.step + ' 步…'))
+    const request = stepRequest = { key }
+    if (stepCache?.key !== key) updateRegion(output, empty('正在读取第 ' + stepRow.step + ' 步…'))
     try {
-      const payload = await api(runPath() + '/context/' + dispatch.step)
+      const payload = await api(runPath() + '/context/' + stepRow.step)
       if (!connected() || request !== stepRequest) return
-      stepCache = {key,payload}
-      updateRegion(output, stepEvidence(dispatch,payload,offline))
+      stepCache = { key, payload }
+      updateRegion(output, stepEvidence(stepRow, payload, mock))
     } catch {
       if (connected() && request === stepRequest) {
-        updateRegion(output, stepEvidence(dispatch) + note('留档暂不可读取，可刷新重试。'))
+        updateRegion(output, stepEvidence(stepRow) + note('留档暂不可读取，可刷新重试。'))
       }
     } finally {
       if (request === stepRequest) stepRequest = null
@@ -191,17 +191,17 @@ export async function flowPanel(view, api, id, initialTab) {
       find('step').onchange = event => { step = Number(event.target.value); void showStep() }
     }
     updateRegion(find('messages'), currentMessages(data))
-    const entries = data.dispatches.map(d => [d.step, '第 ' + d.step + ' 步 · ' + status(d.outcome)])
-    if (step != null && !data.dispatches.some(d => d.step === step)) step = null
+    const entries = data.steps.map(d => [d.step, '第 ' + d.step + ' 步 · ' + status(d.outcome)])
+    if (step != null && !data.steps.some(d => d.step === step)) step = null
     const picker = find('step')
-    options(picker, entries.length ? entries : [['','暂无步骤']], String(step ?? data.dispatches.at(-1)?.step ?? ''))
+    options(picker, entries.length ? entries : [['', '暂无步骤']], String(step ?? data.steps.at(-1)?.step ?? ''))
     picker.disabled = !entries.length
     void showStep()
   }
 
   function drawTab() {
     if (tab === 'window') {
-      const version = JSON.stringify([selected,data?.run.status,data?.dispatches,data?.events.at(-1)?.seq])
+      const version = JSON.stringify([selected, data?.run.status, data?.steps, data?.events.at(-1)?.seq])
       if (windowVersion === version || detail.querySelector('[data-cx-mode="sim"][aria-pressed="true"]')) return
       windowVersion = version
       const root = document.createElement('div')

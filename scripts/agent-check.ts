@@ -1,4 +1,4 @@
-// Local opt-in acceptance test. Never attach to a running Lab or approve a real project's changes.
+// Local opt-in acceptance test. Never attach to a running dev server or approve a real project's changes.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -6,16 +6,16 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { lab } from '../src/infra/bootstrap.ts'
-import { control } from '../src/control/server.ts'
-import { worker } from '../src/worker/runner.ts'
-import type { Turn } from '../src/core/runtime.ts'
+import { connectLocalStorage } from '../src/infra/bootstrap.ts'
+import { createApiServer } from '../src/api/server.ts'
+import { startWorker } from '../src/worker/worker.ts'
+import type { ToolExecution } from '../src/core/runtime.ts'
 
 const model='qwen3:4b-instruct'
 const dir=await mkdtemp(join(tmpdir(),'tiny-agent-check-'))
-const services=await lab(dir)
-const server=control(services,model).listen(0,'127.0.0.1')
-const stop=worker(services,'agent-check')
+const storage=await connectLocalStorage(dir)
+const server=createApiServer(storage,model).listen(0,'127.0.0.1')
+const stop=startWorker(storage,'agent-check')
 try {
   await once(server,'listening')
   const address=server.address()
@@ -28,12 +28,12 @@ try {
     assert.ok(response.ok,data.error)
     return data
   }
-  assert.ok((await api('/health')).agentReady,'请先启动本机 Ollama 并安装 '+model)
+  assert.ok((await api('/health')).modelReady,'请先启动本机 Ollama 并安装 '+model)
   const source='function multiply(a, b) { return a - b }\n'
   const target='lib/math.js'
   const files={[target]:source,'README.md':'# Calc\n'}
   async function run(task:string,project=false) {
-    const {id}=await api('/runs',{mode:'agent',session:{id:randomUUID(),revision:0},task,files:project?files:{}})
+    const {id}=await api('/runs',{workspaceMode:'project',session:{id:randomUUID(),revision:0},task,files:project?files:{}})
     const path='/runs/'+id
     let approved=false
     const deadline=Date.now()+180000
@@ -41,7 +41,7 @@ try {
       await sleep(350)
       const state=await api(path)
       if (state.status==='waiting') {
-        const a=state.approval
+        const a=state.approvalRequest
         assert.ok(project && !approved && a.path===target && a.before===source && a.after===source.replace(' - ',' * '),
           '模型建议的修改超出验收范围，未批准')
         assert.deepEqual(await api(path+'/files'),files)
@@ -51,12 +51,12 @@ try {
       if (state.status==='running' || state.status==='queued' || state.status==='waiting') continue
       assert.equal(state.status,'done',state.answer)
       assert.ok(state.answer.trim())
-      const turns:Turn[]=state.turns
-      console.log(task,'→',turns.map(t=>t.call.name).join(' → ') || '直接回答','→',state.answer.slice(0,180))
-      if (!project) assert.equal(turns.length,0)
+      const toolHistory:ToolExecution[]=state.toolHistory
+      console.log(task,'→',toolHistory.map(t=>t.call.name).join(' → ') || '直接回答','→',state.answer.slice(0,180))
+      if (!project) assert.equal(toolHistory.length,0)
       else {
         assert.ok(approved)
-        assert.ok(turns.some(t=>t.call.name==='check_js' && t.call.args.path===target &&
+        assert.ok(toolHistory.some(t=>t.call.name==='check_js' && t.call.args.path===target &&
           t.result.status==='ok' && t.result.text==='true'),'缺少返回 true 的检查')
         assert.equal((await api(path+'/files?head=1'))[target],source.replace(' - ',' * '))
         await api(path+'/undo',{revision:state.session.revision})
@@ -73,6 +73,6 @@ try {
   server.close()
   server.closeAllConnections()
   await stop()
-  await services.close()
+  await storage.close()
   await rm(dir,{recursive:true,force:true})
 }

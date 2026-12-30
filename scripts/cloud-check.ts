@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { compose, docker } from '../infra/cloud/compose.ts'
-import { verifyCloud } from '../infra/cloud/verify.ts'
+import { compose, docker } from '../infra/docker/compose.ts'
+import { verifyDocker } from '../infra/docker/verify.ts'
 
 async function check() {
   docker(['compose', 'version'], process.env, 10_000)
@@ -11,7 +11,7 @@ async function check() {
   let workers: string[] = []
   function up(build = false) {
     stack.run(['up', '-d', ...(build ? ['--build'] : ['--no-build'])], { timeout: 300_000 })
-    const address = stack.run(['port', 'control', '4317'], { capture: true })
+    const address = stack.run(['port', 'api', '4317'], { capture: true })
     assert.match(address, /^127\.0\.0\.1:[1-9]\d*$/)
     assert.notEqual(address, '127.0.0.1:4317')
     origin = 'http://' + address
@@ -40,7 +40,7 @@ async function check() {
   try {
     up(true)
     console.log('通过 · Compose 中的 S3 服务完成带签名的条件写、读取和删除')
-    await verifyCloud({
+    await verifyDocker({
       url: () => origin,
       workers(which) {
         if (which === 'both') {
@@ -56,7 +56,7 @@ async function check() {
         return count
       },
       redisKinds(id) {
-        const entries: Array<[string, string[]]> = JSON.parse(redis('XRANGE', 'tiny:live:' + id, '-', '+'))
+        const entries: Array<[string, string[]]> = JSON.parse(redis('XRANGE', 'tiny:run:' + id + ':signals', '-', '+'))
         return entries.map(([, fields]) => fields[fields.indexOf('kind') + 1])
       },
       restart() {
@@ -66,7 +66,7 @@ async function check() {
     })
   } catch (error) {
     try { stack.run(['ps', '-a'], { timeout: 10_000 }) } catch { /* Keep the original failure. */ }
-    try { stack.run(['logs', '--no-color', '--tail', '30', 'objects-ready', 'control', 'worker'],
+    try { stack.run(['logs', '--no-color', '--tail', '30', 'objects-ready', 'api', 'worker'],
       { timeout: 10_000 }) } catch { /* Keep the original failure. */ }
     throw error
   } finally {
@@ -79,6 +79,6 @@ async function check() {
 try {
   await check()
 } catch (error) {
-  console.error(error instanceof Error ? error.message : '云端集成验收失败')
+  console.error(error instanceof Error ? error.message : 'Docker 集成验收失败')
   process.exitCode = 1
 }

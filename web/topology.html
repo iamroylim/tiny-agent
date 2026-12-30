@@ -46,11 +46,11 @@ code{font:12px/1.6 var(--font-mono,monospace);overflow-wrap:anywhere}
 }
 </style>
 <main>
-<header><h1>Tiny Agent　/　运行拓扑</h1><nav id="mode" aria-label="部署方式"><button>多进程 · Cloud</button><button>单机 · Lab</button></nav></header>
+<header><h1>Tiny Agent　/　运行拓扑</h1><nav id="mode" aria-label="部署方式"><button>多进程 · Docker</button><button>本地开发 · Dev</button></nav></header>
 <section aria-label="架构图">
 <div class="box wide" id="client"><b>Web Console</b><p>任务与审批　·　提示与知识　·　Tiny Langfuse　·　Tiny Promptfoo</p></div>
 <div class="channel">HTTP 提交与查询　/　SSE 推送与补读</div>
-<div class="box wide" id="control"><div class="layer"><em>01</em><b>Control</b><span>控制面</span></div><p>幂等接收　·　冻结上下文　·　评测与评分　·　清理旧对象</p></div>
+<div class="box wide" id="api"><div class="layer"><em>01</em><b>API Server</b><span>接口服务</span></div><p>幂等接收　·　冻结上下文　·　评测与评分　·　清理旧对象</p></div>
 <div class="arrows"><i>状态与事件</i><i>唤醒与增量</i><i>读取与清理</i></div>
 <div class="grid">
 <div id="db" class="box pg"><b>PostgreSQL</b><p>会话、任务、租约、审批、指针</p><p>Prompt、资料、Trace、分数</p></div>
@@ -61,22 +61,22 @@ code{font:12px/1.6 var(--font-mono,monospace);overflow-wrap:anywhere}
 <div class="box wide" id="worker"><div class="layer"><em>02</em><b id="count">Worker × 2</b><span>执行面</span></div><p>Harness　·　决策循环　·　Skills　·　上下文压缩　·　权限检查</p></div>
 <div class="arrows"><i>决策 / 用量</i><i>进程间通信</i><i>提交复核</i></div>
 <div class="grid">
-<div id="model" class="box"><b>模型网关</b><p>离线脚本 · 本机模型</p><p>能力筛选 · 主备切换</p></div>
-<div id="env" class="box env"><b>envd 守护进程</b><p>按认领绑定 · 用后释放</p><p>MCP stdio → QuickJS</p></div>
+<div id="model" class="box"><b>模型网关</b><p>mock 脚本 · 本机模型</p><p>能力筛选 · 主备切换</p></div>
+<div id="env" class="box env"><b>沙箱工具进程</b><p>按租约绑定 · 用后释放</p><p>MCP stdio → QuickJS</p></div>
 <div id="review" class="box pg"><b>只读子 Agent</b><p>独立的上下文和预算</p><p>两条 JS 断言 → checks 分</p></div>
 </div>
 </section>
-<div class="heads"><nav id="cases" aria-label="实验场景"><button>审批交接</button><button>租约过期</button><button>对象故障</button><button>评测回溯</button></nav><small id="start">npm run cloud</small></div>
+<div class="heads"><nav id="cases" aria-label="实验场景"><button>审批交接</button><button>租约过期</button><button>对象故障</button><button>评测回溯</button></nav><small id="start">npm run docker</small></div>
 <p><a href="execution.html">打断、撤销与模型切换的分步演示 →</a></p>
 <div id="why" aria-live="polite"><b></b><p></p><code></code></div>
 </main>
 <script>
 const $=id=>document.getElementById(id)
 const lessons=[
- ['control db worker env','为什么审批时可以关闭 Worker？','第 4 步先保存编辑意图，再进入 waiting 并释放租约。批准后重新排队，接手的 Worker 读取快照，核对调用编号和替换内容。第 6 步结束。','handoff'],
- ['worker db obj','旧 Worker 醒来后还能覆盖结果吗？','A 的租约过期，B 认领后把 epoch 从 1 增到 2。A 即便上传成功，也无法用旧 epoch 切换数据库指针。之后由 Control 清理孤立对象。','zombie-worker'],
+ ['api db worker env','为什么审批时可以关闭 Worker？','第 4 步先保存编辑意图，再进入 waiting 并释放租约。批准后重新排队，接手的 Worker 读取快照，核对调用编号和替换内容。第 6 步结束。','handoff'],
+ ['worker db obj','旧 Worker 醒来后还能覆盖结果吗？','A 的租约过期，B 认领后把租约版本从 lease v1 增到 lease v2。A 即便上传成功，也无法用旧租约版本切换数据库指针。之后由 API Server 清理孤立对象。','zombie-worker'],
  ['db obj worker','如果写到一半断了呢？','对象上传完成后才允许更新数据库指针。写入失败时，旧快照仍能读取。若已经取消任务，执行者也失去了提交权限。','object-failure'],
- ['client control db','为什么格式正确只得了 0.5 分？','示例要求合法 JSON，且键名和值都保持小写。大写转换只通过前一项。点击矩阵中的这一格，查看生成和断言，再添加人工评分。评测由 Control 执行。','promptfoo']
+ ['client api db','为什么格式正确只得了 0.5 分？','示例要求合法 JSON，且键名和值都保持小写。大写转换只通过前一项。点击矩阵中的这一格，查看生成和断言，再添加人工评分。评测由 API Server 执行。','promptfoo']
 ]
 function choose(group,fn){
  const buttons=[...$(group).children]
@@ -86,14 +86,14 @@ function choose(group,fn){
  })
  buttons[0].click()
 }
-choose('mode',lab=>{
- $('db').firstChild.textContent=lab?'PGlite · 内嵌 PG':'PostgreSQL'
- $('bus').firstChild.textContent=lab?'进程内事件':'Redis'
- $('bus').children[1].textContent=lab?'EventEmitter 唤醒':'Pub/Sub 与限长 Stream'
- $('bus').children[2].textContent=lab?'定时扫描作为兜底':'断开后回到数据库轮询'
- $('obj').firstChild.textContent=lab?'本地文件':'S3 · SeaweedFS'
- $('count').textContent=lab?'同进程 Worker':'Worker × 2'
- $('start').textContent=lab?'npm run lab':'npm run cloud'
+choose('mode',dev=>{
+ $('db').firstChild.textContent=dev?'PGlite · 内嵌 PG':'PostgreSQL'
+ $('bus').firstChild.textContent=dev?'进程内事件':'Redis'
+ $('bus').children[1].textContent=dev?'EventEmitter 唤醒':'Pub/Sub 与限长 Stream'
+ $('bus').children[2].textContent=dev?'定时扫描作为兜底':'断开后回到数据库轮询'
+ $('obj').firstChild.textContent=dev?'本地文件':'S3 · SeaweedFS'
+ $('count').textContent=dev?'同进程 Worker':'Worker × 2'
+ $('start').textContent=dev?'npm run dev':'npm run docker'
 })
 choose('cases',index=>{
  const [keys,title,detail,cmd]=lessons[index]

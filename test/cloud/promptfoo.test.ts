@@ -1,11 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { baseline, compile, grade, type Check } from '../../src/observability/promptfoo.ts'
+import { baseline, compile, grade, type Check } from '../../src/observability/eval-suite.ts'
 
 const fixture = {
   prompts: [{ label: '原样', text: '{{ input }}' }],
-  providers: ['offline:echo', 'offline:upper', 'local'],
+  providers: ['mock:echo', 'mock:upper', 'local'],
   tests: [
     { description: '小写', vars: { input: 'hello' }, assert: [{ type: 'equals', value: 'hello' }] },
     { description: '大写', vars: { input: 'WORLD' }, assert: [{ type: 'equals', value: 'WORLD' }] },
@@ -19,12 +19,12 @@ function makeSuite(overrides: Record<string, unknown> = {}): string {
 test('compiles the prompt, provider and test matrix in declaration order', () => {
   const cells = compile(makeSuite({ prompts: [...fixture.prompts, { label: '包装', text: '[{{input}}]' }] }))
   assert.deepEqual(cells[0], {
-    label: '原样', provider: 'offline:echo', test: '小写', prompt: 'hello',
+    label: '原样', provider: 'mock:echo', test: '小写', prompt: 'hello',
     checks: [{ type: 'equals', value: 'hello' }],
   })
   assert.deepEqual(cells.slice(0, 6).map(({ provider, test, prompt }) => [provider, test, prompt]), [
-    ['offline:echo', '小写', 'hello'], ['offline:echo', '大写', 'WORLD'],
-    ['offline:upper', '小写', 'hello'], ['offline:upper', '大写', 'WORLD'],
+    ['mock:echo', '小写', 'hello'], ['mock:echo', '大写', 'WORLD'],
+    ['mock:upper', '小写', 'hello'], ['mock:upper', '大写', 'WORLD'],
     ['local', '小写', 'hello'], ['local', '大写', 'WORLD'],
   ])
   assert.equal(cells.length, 12)
@@ -52,7 +52,7 @@ test('substitutes variables once and requires an explicit value for every placeh
 test('rejects duplicate names, YAML keys, aliases and explicit tags', () => {
   const [sample] = fixture.tests
   assert.throws(() => compile(makeSuite({ prompts: [...fixture.prompts, { label: ' 原样 ', text: 'hi' }] })), /Duplicate prompt label/)
-  assert.throws(() => compile(makeSuite({ providers: ['offline:echo', 'offline:echo'] })), /Duplicate provider/)
+  assert.throws(() => compile(makeSuite({ providers: ['mock:echo', 'mock:echo'] })), /Duplicate provider/)
   assert.throws(() => compile(makeSuite({ tests: [sample, sample] })), /Duplicate test description/)
   assert.throws(() => compile('prompts: []\nprompts: []'), /DUPLICATE_KEY/)
   assert.throws(() => compile('vars: &vars { input: hello }\nreused: *vars'), /aliases are disabled/)
@@ -124,14 +124,14 @@ test('runs the Chinese suite against both deterministic baselines', () => {
     const { pass, score } = grade(cell.checks, baseline(cell.provider, cell.prompt))
     return [cell.label, cell.provider, pass, score]
   }), [
-    ['直接回显', 'offline:echo', false, 0],
-    ['直接回显', 'offline:upper', false, 0],
-    ['包装为 JSON', 'offline:echo', true, 1],
-    ['包装为 JSON', 'offline:upper', false, 0.5],
+    ['直接回显', 'mock:echo', false, 0],
+    ['直接回显', 'mock:upper', false, 0],
+    ['包装为 JSON', 'mock:echo', true, 1],
+    ['包装为 JSON', 'mock:upper', false, 0.5],
   ])
-  assert.equal(baseline('offline:echo', ' Hello '), ' Hello ')
-  assert.equal(baseline('offline:upper', 'Hello 世界'), 'HELLO 世界')
-  for (const provider of ['local', 'offline:unknown']) {
-    assert.throws(() => baseline(provider, 'hello'), /Baseline requires offline/)
+  assert.equal(baseline('mock:echo', ' Hello '), ' Hello ')
+  assert.equal(baseline('mock:upper', 'Hello 世界'), 'HELLO 世界')
+  for (const provider of ['local', 'mock:unknown']) {
+    assert.throws(() => baseline(provider, 'hello'), /Baseline requires mock/)
   }
 })

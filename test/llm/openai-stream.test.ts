@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { gateway } from '../../src/llm/gateway.ts'
+import { createModelCaller } from '../../src/llm/gateway.ts'
 import { readOpenAIStream } from '../../src/llm/openai-stream.ts'
 
-const context = { task: 'Fix sum.', memory: '', turns: [] }
+const context = { task: 'Fix sum.', sharedNote: '', toolHistory: [] }
 const bytes = new TextEncoder()
 const event = (data: unknown) => `data: ${JSON.stringify(data)}\n\n`
 const chunk = (delta: object, finish_reason: string | null = null) => event({ choices: [{ index: 0, delta, finish_reason }] })
@@ -24,7 +24,7 @@ test('OpenAI streams multiline SSE and split UTF-8 before completion, then repor
     start(controller) { stream = controller },
     cancel() { cancelled = true },
   })
-  const decide = gateway('openai:local', {
+  const decide = createModelCaller('openai:local', {
     usage: value => usage.push(value),
     delta(value) { seen.push(value); first.resolve(value) },
   }, async (_url, init) => {
@@ -57,7 +57,7 @@ test('OpenAI assembles tool fragments without exposing reasoning or arguments', 
     function: { name: 'read_', arguments: '{"path":"' } }] })
   const next = chunk({ tool_calls: [{ index: 0, id: 'file', function: { name: 'file', arguments: 'sum.js"}' } }] })
   const usage: unknown[] = []
-  const decide = gateway('openai:local', {
+  const decide = createModelCaller('openai:local', {
     usage: value => usage.push(value),
     delta() { assert.fail('tool and reasoning fields must not be forwarded') },
   }, async () => sse((first + next + finishTool +
@@ -72,7 +72,7 @@ test('OpenAI assembles tool fragments without exposing reasoning or arguments', 
 test('OpenAI accepts a JSON response to a stream request with one HTTP attempt', async () => {
   let requests = 0
   const usage: unknown[] = []
-  const decide = gateway('openai:local', {
+  const decide = createModelCaller('openai:local', {
     usage: value => usage.push(value),
     delta() { assert.fail('JSON served no deltas') },
   }, async (_url, init) => {
@@ -110,7 +110,7 @@ test('OpenAI rejects incomplete, malformed or oversized streams without returnin
   ]
   for (const [wire, error] of cases) {
     let requests = 0
-    const decide = gateway('openai:local', {
+    const decide = createModelCaller('openai:local', {
       delta(text) { assert.notEqual(text, 'overflow') },
       usage() { assert.fail('failed stream reported usage') },
     }, async () => {
@@ -132,14 +132,14 @@ test('OpenAI rejects incomplete, malformed or oversized streams without returnin
       event({ choices: [], usage: { prompt_tokens: 'malformed', completion_tokens: 40 } }) + done, /OpenAI-compatible stream error/],
     [`event: error\ndata: ${JSON.stringify({ error: 'boom', usage: { prompt_tokens: 80, completion_tokens: 40 } })}\n\n` + done, /OpenAI-compatible stream error/],
   ] as [BodyInit, RegExp][]) {
-    const decide = gateway('openai:local', {
+    const decide = createModelCaller('openai:local', {
       delta(text) { assert.notEqual(text, 'overflow') },
       usage: u => billed.push(u),
     }, async () => sse(wire))
     await assert.rejects(decide(context), error)
   }
   let pulled = 0
-  const resetDecide = gateway('openai:local', {
+  const resetDecide = createModelCaller('openai:local', {
     delta() {},
     usage: u => billed.push(u),
   }, async () => sse(new ReadableStream<Uint8Array>({
@@ -177,7 +177,7 @@ test('OpenAI aborts a stalled SSE body or a stream being forwarded', { timeout: 
     const controller = new AbortController()
     const reason = new Error('cancelled')
     let cancelled = false
-    const decide = gateway('openai:local', {
+    const decide = createModelCaller('openai:local', {
       signal: controller.signal,
       delta() { controller.abort(reason) },
       usage() { assert.fail('cancelled stream reported usage') },
@@ -203,7 +203,7 @@ test('OpenAI routing keeps busy fallback and stops after a broken HTTP 200 strea
   const route = [{ model: 'openai:first', tools: true }, { model: 'openai:second', tools: true }]
   const seen: string[] = []
   const models: string[] = []
-  const decide = gateway('route:local', {
+  const decide = createModelCaller('route:local', {
     route, delta: text => seen.push(text),
     usage() { assert.fail('unexpected usage') },
   }, async (_url, init) => {
@@ -221,7 +221,7 @@ test('OpenAI routing keeps busy fallback and stops after a broken HTTP 200 strea
 
 test('OpenAI captures cached_tokens from SSE prompt_tokens_details and JSON cache_read_input_tokens', async () => {
   const usage: unknown[] = []
-  const sseDecide = gateway('openai:local', {
+  const sseDecide = createModelCaller('openai:local', {
     usage: value => usage.push(value),
     delta() {},
   }, async () => sse(chunk({ content: 'cached' }) + stop + event({
@@ -230,7 +230,7 @@ test('OpenAI captures cached_tokens from SSE prompt_tokens_details and JSON cach
   }) + done))
   assert.deepEqual(await sseDecide(context), { answer: 'cached' })
 
-  const jsonDecide = gateway('openai:local', {
+  const jsonDecide = createModelCaller('openai:local', {
     usage: value => usage.push(value),
   }, async () => Response.json({
     choices: [{ message: { content: 'anthropic-style' } }],

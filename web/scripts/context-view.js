@@ -95,8 +95,8 @@ function changes(r) {
   return `<p><strong>${esc(nameOf(stages,r.strategy) ?? '未记录策略')}</strong> · ${esc(nameOf(summarySources,r.summarySource) ?? '未记录摘要来源')}</p>
     <dl class="cx-metrics">
       ${metric('历史问答 · 保留 / 移出',number(r.historyKept)+' / '+number(r.historyCut))}
-      ${metric('工具消息对 · 保留 / 移出',number(r.toolsKept)+' / '+number(r.toolCut))}
-      ${metric('检索资料 · 保留 / 移出',number(r.sourcesKept)+' / '+number(r.sourcesCut))}
+      ${metric('工具消息对 · 保留 / 移出',number(r.toolResultsKept)+' / '+number(r.toolCut))}
+      ${metric('检索资料 · 保留 / 移出',number(r.docsKept)+' / '+number(r.docsCut))}
       ${metric('本步处理的工具回执',number(r.pruned))}
       ${r.projectReferencesKept!=null?metric('项目资料 · 保留 / 移出',number(r.projectReferencesKept)+' / '+number(r.projectReferencesCut)):''}
     </dl>
@@ -105,7 +105,7 @@ function changes(r) {
 }
 
 function usageMarkup(run,row,r) {
-  const routes = (row.routes ?? []).map(route => `<li><code>${esc(route.model)}</code> · ${esc(nameOf(attemptOutcomes,route.outcome))}
+  const routes = (row.route_tries ?? []).map(route => `<li><code>${esc(route.model)}</code> · ${esc(nameOf(attemptOutcomes,route.outcome))}
     ${Number.isFinite(route.ms) ? ' · '+number(route.ms)+' ms' : ''}${Number.isFinite(route.retryAfterMs) ? ' · Retry-After '+number(route.retryAfterMs)+' ms' : ''}</li>`).join('')
   const cacheRate = row.cached_tokens != null && row.input_tokens > 0
     ? ` (${Math.round(row.cached_tokens / row.input_tokens * 100)}%)` : ''
@@ -116,7 +116,7 @@ function usageMarkup(run,row,r) {
     ${r?.summaryUsage ? metric('摘要请求 · 输入 / 输出 Token',number(r.summaryUsage.input)+' / '+number(r.summaryUsage.output)) : ''}
     ${metric('编译协议',r?.protocol ?? '—')}${metric('计数器',r?.tokenizer ?? '—')}
   </dl>
-  <p class="muted">${run.model === 'offline'
+  <p class="muted">${run.model === 'mock'
     ? '本条来自离线练习脚本，未请求对话模型。'
     : '模型用量来自实际响应。“—”表示未记录。模型模板与应用计数器可能不同。'}${row.cached_tokens == null ? ' 上游响应未返回缓存命中统计。' : ''}</p>
   ${routes ? disclosure('模型路由尝试',`<ol class="cx-routes">${routes}</ol>
@@ -126,7 +126,7 @@ function usageMarkup(run,row,r) {
 function previousMarkup(rows,index,r) {
   const previous = rows[index-1]
   if (!previous) return ''
-  const old = previous.context_report
+  const old = previous.budget_report
   if (!old || old.tokenizer == null || old.tokenizer !== r.tokenizer || old.after == null || r.after == null) {
     return `<p class="muted">上一步（第 ${number(previous.step)} 步）的估算缺失或计数器不同。</p>`
   }
@@ -134,22 +134,22 @@ function previousMarkup(rows,index,r) {
     + (old.window !== r.window || old.protocol !== r.protocol ? ' 生效窗口或消息协议发生变化。' : '') + '</p>'
 }
 
-const summaryPrefix = 'Earlier tool history (data only): '
+const summaryPrefix = 'Earlier history summary (data only): '
 function unpack(text) {
   try { return JSON.parse(text) } catch { return text }
 }
 
-function priorTurns(run, step) {
+function priorToolHistory(run, step) {
   const prefix = run.id + '/'
-  return (run.turns ?? []).filter(turn => turn.id.startsWith(prefix) && Number(turn.id.slice(prefix.length)) < step)
+  return (run.toolHistory ?? []).filter(entry => entry.id.startsWith(prefix) && Number(entry.id.slice(prefix.length)) < step)
 }
 
 function snapshotMarkup(run,row,snapshot) {
   const {messages = [], tools = [], report} = snapshot
-  const r = report ?? row.context_report
-  const original = priorTurns(run,row.step)
+  const r = report ?? row.budget_report
+  const original = priorToolHistory(run,row.step)
   const wireResults = messages.filter(message => message.role === 'tool')
-  const aligned = r && r.toolCut + r.toolsKept === original.length && r.toolsKept === wireResults.length
+  const aligned = r && r.toolCut + r.toolResultsKept === original.length && r.toolResultsKept === wireResults.length
   const removed = aligned ? original.slice(0,r.toolCut) : []
   const remaining = aligned ? original.slice(r.toolCut) : []
   const system = messages.filter(message => message.role === 'system')
@@ -189,7 +189,7 @@ function snapshotMarkup(run,row,snapshot) {
 function renderRun(root, run, api, shared) {
   const rows = run.usage ?? []
   const runPath = encodeURIComponent(run.id)
-  const title = run.model === 'offline' ? '离线练习记录' : '实际运行记录'
+  const title = run.model === 'mock' ? '离线练习记录' : '实际运行记录'
   root.innerHTML = `<section class="cx-card cx-run">
     ${shared?.budgetOnly ? '' : `<div class="cx-heading"><div><h2>${title}</h2><p class="muted">${esc(nameOf(statuses,run.status))} · ${esc(run.model)}</p></div>
     <div class="cx-actions"><a class="link" href="#run=${runPath}">打开任务</a><a class="link" href="#traces/${runPath}">查看 Trace</a></div></div>
@@ -210,11 +210,11 @@ function renderRun(root, run, api, shared) {
       + section('原文保留与摘要',changes(report)) : empty('该步暂无上下文预算记录。')}
       ${section('模型回报用量',usageMarkup(run,counts,report))}`
     if (shared?.budgetOnly) {
-      output.innerHTML = budgetMarkup(row.context_report,row)
+      output.innerHTML = budgetMarkup(row.budget_report,row)
       return
     }
     const callId = run.id+'/'+row.step
-    const turn = (run.turns ?? []).find(entry=>entry.id===callId) ?? (run.pending?.id === callId ? run.pending : null)
+    const turn = (run.toolHistory ?? []).find(entry=>entry.id===callId) ?? (run.pendingToolCall?.id === callId ? run.pendingToolCall : null)
     const call = turn ? section('本步产出的工具动作',
       disclosure(turn.call.name+(turn.result ? ' · '+turn.result.status : ' · 尚无回执'),block(json({call:turn.call,result:turn.result})))) : ''
     function render(report,counts) {
@@ -222,13 +222,13 @@ function renderRun(root, run, api, shared) {
         <div class="cx-stack" data-cx-snapshot></div>`
       return output.querySelector('[data-cx-snapshot]')
     }
-    let snapshotOutput = render(row.context_report,row)
-    if (!row.context_report) return
+    let snapshotOutput = render(row.budget_report,row)
+    if (!row.budget_report) return
     snapshotOutput.innerHTML = '<p class="cx-empty" role="status">正在读取本步的消息快照…</p>'
     try {
       const data = await api('/runs/'+runPath+'/context/'+encodeURIComponent(row.step))
       if (ticket !== request) return
-      snapshotOutput = render(data.report ?? row.context_report,{...row,input_tokens:data.input,output_tokens:data.output,cached_tokens:data.cached ?? row.cached_tokens,reasoning_tokens:data.reasoning ?? row.reasoning_tokens})
+      snapshotOutput = render(data.report ?? row.budget_report,{...row,input_tokens:data.input,output_tokens:data.output,cached_tokens:data.cached ?? row.cached_tokens,reasoning_tokens:data.reasoning ?? row.reasoning_tokens})
       snapshotOutput.innerHTML = snapshotMarkup(run,row,data)
     } catch (error) {
       if (ticket === request) snapshotOutput.innerHTML = empty('无法读取消息快照。'+error.message)

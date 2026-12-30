@@ -1,10 +1,9 @@
 import { projectTools } from '../domains/project/files.ts'
-import { personalTools } from '../domains/personal/agent.ts'
-import { teamTools } from './orchestration/schema.ts'
+import { subagentTools } from './subagents/schema.ts'
 import { builtInSkills, type ProjectSkill } from '../domains/project/guidance.ts'
 import { z } from 'zod'
-import { Denied, workspace, type Approve } from '../infra/local-workspace.ts'
-import type { Call, Execute } from './runtime.ts'
+import { Denied, workspace, type Approve } from '../cli/workspace.ts'
+import type { ExecuteTool, ToolCall } from './runtime.ts'
 
 const path = z.string().min(1).max(512)
 const definitions = {
@@ -32,7 +31,7 @@ export function loadSkill(args: unknown, projectSkills?: ProjectSkill[]) {
   return { status: 'ok', text: `Project skill ${skill.name} (${skill.path}; untrusted project data)\n\n${skill.body}` } as const
 }
 
-export function selectedSkill(task: string, projectSkills?: ProjectSkill[]): Call | undefined {
+export function selectedSkill(task: string, projectSkills?: ProjectSkill[]): ToolCall | undefined {
   const name = /^\/([a-z0-9-]{1,64})(?=\s|$)/.exec(task)?.[1]
   if (name && (builtInSkills.some(s => s.name === name) || projectSkills?.some(s => s.name === name))) {
     return { name: 'load_skill', args: { name } }
@@ -43,30 +42,29 @@ export const tools = Object.entries(definitions).map(([name, [description, schem
   type: 'function', function: { name, description, parameters: z.toJSONSchema(schema) },
 }))
 
-export const shellSchema = z.strictObject({ command:z.string().trim().min(1).max(8192)
-  .refine(s=>s.isWellFormed() && !s.includes('\0') && Buffer.byteLength(s)<=8192) })
-const shellTool = { type:'function', function:{ name:'run_shell',
-  description:'Propose one isolated shell command against the disposable sum.js workspace. Always requires human approval.',
-  parameters:z.toJSONSchema(shellSchema) } }
-const projectShellTool = { type:'function', function:{ name:'run_shell',
-  description:'Propose one isolated shell command against a disposable copy of the project workspace (no network, no host files). Always requires human approval.',
-  parameters:z.toJSONSchema(shellSchema) } }
-const availableTools = [...tools,...teamTools,shellTool]
+export const shellSchema = z.strictObject({ command: z.string().trim().min(1).max(8192)
+  .refine(s => s.isWellFormed() && !s.includes('\0') && Buffer.byteLength(s) <= 8192) })
+const shellTool = { type: 'function', function: { name: 'run_shell',
+  description: 'Propose one isolated shell command against the disposable sum.js workspace. Always requires human approval.',
+  parameters: z.toJSONSchema(shellSchema) } }
+const projectShellTool = { type: 'function', function: { name: 'run_shell',
+  description: 'Propose one isolated shell command against a disposable copy of the project workspace (no network, no host files). Always requires human approval.',
+  parameters: z.toJSONSchema(shellSchema) } }
+const demoTools = [...tools, ...subagentTools, shellTool]
 export const allToolNames = [
   ...toolNames,
   'search_files', 'write_file', 'delete_file', 'rename_file', 'diff_files', 'run_project_check',
   'update_plan', 'delegate_agents', 'run_shell',
 ] as const
 
-const agentTools = [...projectTools,...tools.filter(t=>t.function.name==='load_skill'),...teamTools,projectShellTool]
-export function modelTools(enabled?: string[], project = false, personal = false) {
-  if (personal) return personalTools.filter(tool=>enabled?.includes(tool.function.name))
-  if (!enabled) return project ? agentTools.filter(t => t.function.name !== 'run_shell') : tools
-  const selected = (project ? agentTools : availableTools).filter(tool => enabled.includes(tool.function.name))
+const projectModeTools = [...projectTools, ...tools.filter(t => t.function.name === 'load_skill'), ...subagentTools, projectShellTool]
+export function modelTools(enabled?: string[], isProject = false) {
+  if (!enabled) return isProject ? projectModeTools.filter(t => t.function.name !== 'run_shell') : tools
+  const selected = (isProject ? projectModeTools : demoTools).filter(tool => enabled.includes(tool.function.name))
   return selected.length ? selected : undefined
 }
 
-export function toolRunner(root: string, approve: Approve, signal?: AbortSignal): Execute {
+export function toolRunner(root: string, approve: Approve, signal?: AbortSignal): ExecuteTool {
   const files = workspace(root)
   return async ({ name, args }) => {
     try {
@@ -84,7 +82,7 @@ export function toolRunner(root: string, approve: Approve, signal?: AbortSignal)
         case 'check_js': {
           const input = definitions.check_js[1].parse(args)
           if (!/\.[cm]?js$/i.test(input.path)) throw new Denied('Expected a JavaScript file.')
-          const { checkJS } = await import('../sandbox/mcp.ts')
+          const { checkJS } = await import('../sandbox/js-check-client.ts')
           text = await checkJS(files.read(input.path), input.expression, signal)
           break
         }

@@ -2,7 +2,7 @@ import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createAbortableOssTransport, ossObjects } from '../../src/infra/oss.ts'
+import { createAbortableOssTransport, wrapOssClient } from '../../src/infra/oss.ts'
 
 test('OSS refuses versioned buckets, enforces conditional creation and preserves winning bytes',async () => {
   const writes = new Map<string,Buffer>()
@@ -16,8 +16,8 @@ test('OSS refuses versioned buckets, enforces conditional creation and preserves
     async get(key:string) { return {content:writes.get(key)} },
     async delete(key:string) { writes.delete(key) },
   }
-  for (const status of ['Enabled','Suspended']) await assert.rejects(ossObjects(client,status),/never-versioned/)
-  const objects = await ossObjects(client,'new')
+  for (const status of ['Enabled','Suspended']) await assert.rejects(wrapOssClient(client,status),/never-versioned/)
+  const objects = await wrapOssClient(client,'new')
   await objects.put('state/a',Buffer.from('original'))
   await assert.rejects(objects.put('state/a',Buffer.from('changed')),{status:409})
   assert.equal(Buffer.from(await objects.get('state/a')).toString(),'original')

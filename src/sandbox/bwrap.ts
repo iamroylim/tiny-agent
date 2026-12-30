@@ -4,7 +4,7 @@ import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { runProcess } from './process.ts'
-import { freshProjectWorkspace, freshWorkspace, readProjectWorkspace, readSource, type WorkspaceFiles } from './workspace.ts'
+import { freshProjectWorkspace, freshWorkspace, readProjectWorkspace, readSource, type WorkspaceFiles } from './shell-workspace.ts'
 
 const launcher = '/usr/bin/bwrap'
 

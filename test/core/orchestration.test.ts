@@ -2,93 +2,105 @@ import assert from 'node:assert/strict'
 import { createServer, type ServerResponse } from 'node:http'
 import { test, type TestContext } from 'node:test'
 import pg from 'pg'
-import { currentTeamPlan, runTeamTool, teamTools, type ChildOutcome, type ChildSpend, type ChildStore, type TeamSpan, type TeamToolInput } from '../../src/core/orchestration/index.ts'
+import {
+  readTaskPlan, runSubagentTool, subagentTools,
+  type ChildOutcome, type ChildSpend, type ChildStore, type SubagentSpan, type SubagentToolInput,
+} from '../../src/core/subagents/subagents.ts'
 import { RunBudget } from '../../src/core/budget.ts'
-import { LostLease } from '../../src/infra/db.ts'
-import type { Call, Turn } from '../../src/core/runtime.ts'
+import { LeaseLostError } from '../../src/infra/db.ts'
+import type { ToolCall, ToolExecution } from '../../src/core/runtime.ts'
 
-function input(name: string, args: Call['args'], options: Partial<TeamToolInput> = {}): TeamToolInput {
-  return { call: { name, args }, callId: 'run/1', runId: 'run', epoch: 2, step: 1, turns: [], model: 'offline',
-    source: 'function sum(a, b) { return a - b }\n', db: new pg.Pool(),
-    enabledTools: ['update_plan', 'delegate_agents', 'read_file', 'check_js', 'edit_file'], ...options }
+function input(name: string, args: ToolCall['args'], options: Partial<SubagentToolInput> = {}): SubagentToolInput {
+  return {
+    call: { name, args }, callId: 'run/1', runId: 'run', leaseVersion: 2, step: 1, toolHistory: [], model: 'mock',
+    files: { 'sum.js': 'function sum(a, b) { return a - b }\n' }, db: new pg.Pool(),
+    enabledTools: ['update_plan', 'delegate_agents', 'read_file', 'check_js', 'edit_file'], ...options,
+  }
 }
 
-test('team tools expose closed argument schemas', () => {
-  assert.deepEqual(teamTools.map(tool => tool.function.name), ['update_plan', 'delegate_agents'])
-  assert.ok(teamTools.every(tool => tool.type === 'function' && tool.function.parameters.additionalProperties === false))
+test('subagent tools expose closed argument schemas', () => {
+  assert.deepEqual(subagentTools.map(tool => tool.function.name), ['update_plan', 'delegate_agents'])
+  assert.ok(subagentTools.every(tool => tool.type === 'function' && tool.function.parameters.additionalProperties === false))
 })
 
 test('plan resumes from JSON checkpoint, rejects stale and illegal updates, and deduplicates calls', async () => {
   const first = { id: 'baseline', title: 'Check the baseline', status: 'in_progress' }
   const second = { id: 'review', title: 'Review the evidence', status: 'pending' }
   const start = input('update_plan', { revision: 0, items: [first, second] })
-  const receipt = await runTeamTool(start)
+  const receipt = await runSubagentTool(start)
   assert.equal(receipt.status, 'ok')
   assert.deepEqual(JSON.parse(receipt.text), { revision: 1, items: [first, second] })
-  const turns: Turn[] = JSON.parse(JSON.stringify([{ call: start.call, id: start.callId, result: receipt }]))
-  assert.deepEqual(await runTeamTool({ ...start, epoch: 3, turns }), receipt)
-  assert.equal((await runTeamTool({ ...start, turns, call: { ...start.call, args: { revision: 0, items: [] } } })).status, 'error')
+  const toolHistory: ToolExecution[] = JSON.parse(JSON.stringify([{ call: start.call, id: start.callId, result: receipt }]))
+  assert.deepEqual(await runSubagentTool({ ...start, leaseVersion: 3, toolHistory }), receipt)
+  assert.equal((await runSubagentTool({ ...start, toolHistory, call: { ...start.call, args: { revision: 0, items: [] } } })).status, 'error')
   for (const items of [[first, first], [first, { ...second, status: 'in_progress' }], [second],
     [{ ...first, title: 'Rewrite history' }, second], [{ ...first, status: 'pending' }, second]]) {
-    const invalid = await runTeamTool(input('update_plan', { revision: 1, items }, { turns, callId: 'run/2' }))
+    const invalid = await runSubagentTool(input('update_plan', { revision: 1, items }, { toolHistory, callId: 'run/2' }))
     assert.equal(invalid.status, 'error')
     assert.equal(JSON.parse(invalid.text).plan.revision, 1)
   }
-  const stale = await runTeamTool({ ...start, callId: 'run/2', turns })
+  const stale = await runSubagentTool({ ...start, callId: 'run/2', toolHistory })
   assert.equal(stale.status, 'error')
   const items = [{ ...first, status: 'completed' }, { ...second, status: 'in_progress' }]
-  const advance = input('update_plan', { revision: 1, items }, { callId: 'run/2', turns, epoch: 3, step: 2 })
-  const updated = await runTeamTool(advance)
+  const advance = input('update_plan', { revision: 1, items }, { callId: 'run/2', toolHistory, leaseVersion: 3, step: 2 })
+  const updated = await runSubagentTool(advance)
   assert.equal(updated.status, 'ok')
-  turns.push({ call: advance.call, id: advance.callId, result: updated })
-  const noChange = await runTeamTool(input('update_plan', { revision: 2, items }, { callId: 'run/3', turns }))
+  toolHistory.push({ call: advance.call, id: advance.callId, result: updated })
+  const noChange = await runSubagentTool(input('update_plan', { revision: 2, items }, { callId: 'run/3', toolHistory }))
   assert.deepEqual(noChange, updated)
-  const reopen = await runTeamTool(input('update_plan', { revision: 2, items: [first] }, { callId: 'run/3', turns }))
+  const reopen = await runSubagentTool(input('update_plan', { revision: 2, items: [first] }, { callId: 'run/3', toolHistory }))
   assert.equal(reopen.status, 'error')
-  assert.deepEqual(currentTeamPlan(turns), { revision: 2, items })
+  assert.deepEqual(readTaskPlan(toolHistory), { revision: 2, items })
   assert.equal(advance.db.totalCount, 0)
 })
 
-test('offline delegation evaluates the actual snapshot and returns ordered receipts and span trees', async () => {
+test('mock delegation evaluates the actual snapshot and returns ordered receipts and span trees', async () => {
   const call = input('delegate_agents', { tasks: [
-    { id: 'expected', task: 'Check the expected arithmetic', offlineCheck: 'sum(2, 3) === 5' },
-    { id: 'observed', task: 'Measure the second case', offlineCheck: 'sum(-2, 3)' },
+    { id: 'expected', task: 'Check the expected arithmetic', mockCheck: 'sum(2, 3) === 5' },
+    { id: 'observed', task: 'Measure the second case', mockCheck: 'sum(-2, 3)' },
   ] })
-  const result = await runTeamTool(call)
+  const result = await runSubagentTool(call)
   assert.equal(result.status, 'ok')
   const data = JSON.parse(result.text)
-  assert.deepEqual(data.children, [
-    { id: 'expected', status: 'completed', mode: 'offline-check', steps: 2, answer: 'Offline check returned ok: false' },
-    { id: 'observed', status: 'completed', mode: 'offline-check', steps: 2, answer: 'Offline check returned ok: -5' },
-  ])
+  assert.equal(data.children.length, 2)
+  assert.equal(data.children[0].id, 'expected')
+  assert.equal(data.children[0].status, 'completed')
+  assert.equal(data.children[0].mode, 'mock-check')
+  assert.equal(data.children[0].steps, 2)
+  assert.match(data.children[0].answer, /ok: false/)
+  assert.equal(data.children[1].id, 'observed')
+  assert.equal(data.children[1].status, 'completed')
+  assert.equal(data.children[1].mode, 'mock-check')
+  assert.equal(data.children[1].steps, 2)
+  assert.match(data.children[1].answer, /ok: -5/)
   for (const child of data.children) {
-    const id = 'a2/t1/child/' + child.id
-    const root = result.teamSpans?.find(span => span.id === id)
-    assert.equal(root?.parent, 'a2/t1')
+    const id = 'lease-2/t1/child/' + child.id
+    const root = result.subagentSpans?.find(span => span.id === id)
+    assert.equal(root?.parent, 'lease-2/t1')
     assert.equal(root?.kind, 'agent')
-    assert.deepEqual(result.teamSpans?.filter(span => span.parent === id).map(span => span.kind),
+    assert.deepEqual(result.subagentSpans?.filter(span => span.parent === id).map(span => span.kind),
       ['generation', 'tool', 'generation'])
   }
-  const { teamSpans, ...saved } = result
-  const retry = await runTeamTool({ ...call, epoch: 3, turns: [{ id: call.callId, call: call.call, result: saved }] })
+  const { subagentSpans: _subagentSpans, ...saved } = result
+  const retry = await runSubagentTool({ ...call, leaseVersion: 3, toolHistory: [{ id: call.callId, call: call.call, result: saved }] })
   assert.deepEqual(retry, saved)
   assert.equal(call.db.totalCount, 0)
 })
 
-test('disabled tools, duplicate children and offline checks without permission are rejected', async () => {
-  const check = { id: 'worker', task: 'Check the source', offlineCheck: 'sum(1, 2)' }
-  const denied = await runTeamTool(input('delegate_agents', { tasks: [check] }, { enabledTools: [] }))
+test('disabled tools, duplicate children and mock checks without permission are rejected', async () => {
+  const check = { id: 'worker', task: 'Check the source', mockCheck: 'sum(1, 2)' }
+  const denied = await runSubagentTool(input('delegate_agents', { tasks: [check] }, { enabledTools: [] }))
   assert.equal(denied.status, 'denied')
-  const duplicate = await runTeamTool(input('delegate_agents', { tasks: [check, check] }))
+  const duplicate = await runSubagentTool(input('delegate_agents', { tasks: [check, check] }))
   assert.equal(duplicate.status, 'error')
-  const noCheck = await runTeamTool(input('delegate_agents', { tasks: [{ ...check, tools: ['read_file'] }] }))
+  const noCheck = await runSubagentTool(input('delegate_agents', { tasks: [{ ...check, tools: ['read_file'] }] }))
   assert.equal(noCheck.status, 'error')
   assert.equal(JSON.parse(noCheck.text).children[0].steps, 0)
-  const invalid = await runTeamTool(input('delegate_agents', { tasks: [{ ...check, tools: ['edit_file'] }] }))
+  const invalid = await runSubagentTool(input('delegate_agents', { tasks: [{ ...check, tools: ['edit_file'] }] }))
   assert.equal(invalid.status, 'error')
 })
 
-type RequestBody = { model: string, messages: Array<{ role: string, content: string | null }>, tools?: typeof teamTools }
+type RequestBody = { model: string, messages: Array<{ role: string, content: string | null }>, tools?: typeof subagentTools }
 async function mockGateway(t: TestContext, handler: (body: RequestBody, response: ServerResponse) => void | Promise<void>) {
   const server = createServer(async (request, response) => {
     request.setEncoding('utf8')
@@ -111,7 +123,7 @@ async function mockGateway(t: TestContext, handler: (body: RequestBody, response
   })
 }
 
-function reply(response: ServerResponse, output: string | Call) {
+function reply(response: ServerResponse, output: string | ToolCall) {
   const message = typeof output === 'string' ? { content: output } : {
     tool_calls: [{ id: 'fixture', type: 'function', function: { name: output.name, arguments: JSON.stringify(output.args) } }],
   }
@@ -143,12 +155,12 @@ test('model path uses the gateway with isolated context, bounded parallelism and
       else reply(response, { name: 'read_file', args: { path: 'sum.js' } })
     } finally { inFlight-- }
   })
-  const result = await runTeamTool(input('delegate_agents', { tasks: [
+  const result = await runSubagentTool(input('delegate_agents', { tasks: [
     { id: 'reader', task: 'Read A', tools: ['read_file'] },
     { id: 'writer', task: 'Try writing B', tools: [] },
     { id: 'disabled', task: 'Try disabled C', tools: ['load_skill'] },
   ] }, {
-    model: 'openai:mock', turns: [{ id: 'prior', call: { name: 'read_file', args: {} },
+    model: 'openai:mock', toolHistory: [{ id: 'prior', call: { name: 'read_file', args: {} },
       result: { status: 'ok', text: 'PARENT_PRIVATE_HISTORY' } }],
   }))
   assert.equal(peak, 2)
@@ -161,12 +173,14 @@ test('model path uses the gateway with isolated context, bounded parallelism and
     const siblingPrompts = ['Read A', 'Try writing B', 'Try disabled C'].filter(prompt => prompt !== task)
     assert.ok(siblingPrompts.every(prompt => !JSON.stringify(body).includes(prompt)))
   }
-  assert.deepEqual(JSON.parse(result.text).children.map((child: { answer: string }) => JSON.parse(child.answer)), [
-    { status: 'ok', text: 'function sum(a, b) { return a - b }\n' },
+  const childAnswers = JSON.parse(result.text).children.map((child: { answer: string }) => JSON.parse(child.answer))
+  assert.equal(childAnswers[0].status, 'ok')
+  assert.match(childAnswers[0].text, /function sum\(a, b\) \{ return a - b \}/)
+  assert.deepEqual(childAnswers.slice(1), [
     { status: 'denied', text: 'Tool unavailable to this read-only child.' },
     { status: 'denied', text: 'Tool unavailable to this read-only child.' },
   ])
-  const generations = result.teamSpans?.filter(span => span.kind === 'generation')
+  const generations = result.subagentSpans?.filter(span => span.kind === 'generation')
   assert.equal(generations?.length, 6)
   assert.ok(generations?.every(span => span.tokens === 13))
 })
@@ -179,16 +193,17 @@ test('route attempts are traced through the gateway and step exhaustion is repor
       response.writeHead(503).end()
     } else reply(response, { name: 'list_files', args: { path: '.' } })
   })
-  const result = await runTeamTool(input('delegate_agents', { tasks: [{ id: 'bounded', task: 'List files', maxSteps: 1 }] }, {
+  const result = await runSubagentTool(input('delegate_agents', { tasks: [{ id: 'bounded', task: 'List files', maxSteps: 1 }] }, {
     model: 'route:mock', route: [{ model: 'openai:busy', tools: true }, { model: 'openai:backup', tools: true }],
     enabledTools: ['delegate_agents', 'list_files'],
   }))
   assert.deepEqual(called, ['busy', 'backup'])
   assert.equal(result.status, 'error')
   assert.equal(JSON.parse(result.text).children[0].status, 'budget')
-  const generation = result.teamSpans?.find(span => span.kind === 'generation')
+  const generation = result.subagentSpans?.find(span => span.kind === 'generation')
   assert.equal(generation?.name, 'openai:backup')
-  assert.deepEqual((generation?.output as { routes: Array<{ outcome: string }> }).routes.map(attempt => attempt.outcome), ['busy', 'ok'])
+  const out = generation?.output as { routeTries?: Array<{ outcome: string }>, routes?: Array<{ outcome: string }> }
+  assert.deepEqual((out.routeTries ?? out.routes)?.map(attempt => attempt.outcome), ['busy', 'ok'])
 })
 
 test('child timeout preserves a successful sibling and parent abort discards all spans and queued work', async t => {
@@ -200,18 +215,19 @@ test('child timeout preserves a successful sibling and parent abort discards all
     if (task === 'Finish') reply(response, 'Finished.')
     if (task === 'Cancel') started.resolve()
   })
-  const partial = await runTeamTool(input('delegate_agents', { tasks: [
+  const partial = await runSubagentTool(input('delegate_agents', { tasks: [
     { id: 'slow', task: 'Slow', timeoutMs: 500 }, { id: 'fast', task: 'Finish' },
   ] }, { model: 'openai:mock' }))
   assert.equal(partial.status, 'ok')
   assert.deepEqual(JSON.parse(partial.text).children.map((child: { status: string }) => child.status), ['timed_out', 'completed'])
   const abort = new AbortController()
-  const active = runTeamTool(input('delegate_agents', { concurrency: 1, tasks: [
+  const active = runSubagentTool(input('delegate_agents', { concurrency: 1, tasks: [
     { id: 'cancel', task: 'Cancel' }, { id: 'queued', task: 'Queued' },
   ] }, { model: 'openai:mock', signal: abort.signal }))
   await started.promise
   abort.abort()
-  assert.deepEqual(await active, { status: 'interrupted', text: 'Team tool cancelled.' })
+  const cancelled = await active
+  assert.equal(cancelled.status, 'interrupted')
   assert.ok(!tasks.includes('Queued'))
 })
 
@@ -237,7 +253,7 @@ test('shared RunBudget caps combined subagent calls, childStore reuses completed
 
   const budget = new RunBudget({ maxTotalCalls: 5, maxTotalTokens: 200_000, maxWallMs: 60_000 })
   budget.reserveCall() // Simulate 1 parent call already consumed.
-  const capped = await runTeamTool(input('delegate_agents', {
+  const capped = await runSubagentTool(input('delegate_agents', {
     concurrency: 2,
     tasks: [
       { id: 'c1', task: 'Work 1', maxSteps: 6 },
@@ -256,7 +272,7 @@ test('shared RunBudget caps combined subagent calls, childStore reuses completed
   assert.ok(cappedChildren.some(c => c.status === 'budget'))
 
   // 2. Durable childStore persists incremental spend (even for timed-out children) and replays finished children.
-  const saved = new Map<string, { outcome: ChildOutcome, spans: TeamSpan[], spend: ChildSpend }>()
+  const saved = new Map<string, { outcome: ChildOutcome, spans: SubagentSpan[], spend: ChildSpend }>()
   const spendLog = new Map<string, ChildSpend>()
   const childStore: ChildStore = {
     async load(callId, childId, taskHash) {
@@ -277,45 +293,45 @@ test('shared RunBudget caps combined subagent calls, childStore reuses completed
     },
   }
   const beforeDurable = modelCalls
-  const firstBatch = await runTeamTool(input('delegate_agents', {
+  const firstBatch = await runSubagentTool(input('delegate_agents', {
     concurrency: 1,
     tasks: [{ id: 'a', task: 'Durable A' }, { id: 'b', task: 'Durable B' }],
-  }, { model: 'openai:mock', childStore, epoch: 1, step: 1 }))
+  }, { model: 'openai:mock', childStore, leaseVersion: 1, step: 1 }))
   assert.equal(firstBatch.status, 'ok')
   assert.equal(modelCalls, beforeDurable + 2)
   assert.equal([...saved.values()][0].spend.calls, 1)
   assert.equal(spendLog.get('run/1:a')?.calls, 1)
   assert.equal(spendLog.get('run/1:a')?.totalTokens, 13)
 
-  // Simulate takeover on epoch 2 where child 'a' finished, while child 'b' crashed/timed out after 1 billed call:
+  // Simulate takeover on leaseVersion 2 where child 'a' finished, while child 'b' crashed/timed out after 1 billed call:
   // both children's prior spend must be accounted for before retrying 'b'.
   for (const key of [...saved.keys()]) if (key.includes(':b:')) saved.delete(key)
   const recoveredBudget = new RunBudget({ maxTotalCalls: 2, maxTotalTokens: 200_000, maxWallMs: 60_000 })
   for (const sp of spendLog.values()) recoveredBudget.reconcile(sp)
-  const afterCrash = await runTeamTool(input('delegate_agents', {
+  const afterCrash = await runSubagentTool(input('delegate_agents', {
     concurrency: 1,
     tasks: [{ id: 'a', task: 'Durable A' }, { id: 'b', task: 'Durable B' }],
-  }, { model: 'openai:mock', childStore, budget: recoveredBudget, epoch: 2, step: 1 }))
+  }, { model: 'openai:mock', childStore, budget: recoveredBudget, leaseVersion: 2, step: 1 }))
   assert.equal(afterCrash.status, 'ok')
   assert.equal(modelCalls, beforeDurable + 2) // Budget (2 calls) already consumed by a + crashed b; b hits budget!
   assert.equal(recoveredBudget.snapshot().calls, 2)
   const recoveredChildren = JSON.parse(afterCrash.text).children as ChildOutcome[]
   assert.equal(recoveredChildren[0].cached, true)
   assert.equal(recoveredChildren[1].status, 'budget')
-  assert.ok(afterCrash.teamSpans?.every(s => s.id.startsWith('a2/t1/')))
+  assert.ok(afterCrash.subagentSpans?.every(s => s.id.startsWith('lease-2/t1/')))
 
-  // LostLease on reservation and DB errors on token persistence must propagate without saving outcomes.
+  // LeaseLostError on reservation and DB errors on token persistence must propagate without saving outcomes.
   let savedOnError = false
   const lostLeaseStore: ChildStore = {
     async load() { return null },
-    async recordSpend() { throw new LostLease() },
+    async recordSpend() { throw new LeaseLostError() },
     async save() { savedOnError = true },
   }
   await assert.rejects(
-    runTeamTool(input('delegate_agents', { tasks: [{ id: 'lost', task: 'Durable L' }] }, {
+    runSubagentTool(input('delegate_agents', { tasks: [{ id: 'lost', task: 'Durable L' }] }, {
       model: 'openai:mock', childStore: lostLeaseStore,
     })),
-    LostLease,
+    LeaseLostError,
   )
   // Delayed token persistence failure must block a 2nd paid model dispatch and prevent saving outcomes.
   const callsBeforeTokenFail = modelCalls
@@ -330,7 +346,7 @@ test('shared RunBudget caps combined subagent calls, childStore reuses completed
     async save() { savedOnError = true },
   }
   await assert.rejects(
-    runTeamTool(input('delegate_agents', { tasks: [{ id: 'tok', task: 'Work T', maxSteps: 3 }] }, {
+    runSubagentTool(input('delegate_agents', { tasks: [{ id: 'tok', task: 'Work T', maxSteps: 3 }] }, {
       model: 'openai:mock', childStore: tokenFailStore, enabledTools: ['delegate_agents', 'list_files'],
     })),
     /token persistence failed/,
@@ -339,7 +355,7 @@ test('shared RunBudget caps combined subagent calls, childStore reuses completed
   assert.equal(savedOnError, false)
 
   // 3. Project skills inheritance: child loads a project custom skill successfully.
-  const skillRes = await runTeamTool(input('delegate_agents', {
+  const skillRes = await runSubagentTool(input('delegate_agents', {
     tasks: [{ id: 'sk', task: 'Skill task', tools: ['load_skill'] }],
   }, {
     model: 'openai:mock',

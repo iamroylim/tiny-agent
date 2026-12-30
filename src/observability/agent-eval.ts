@@ -4,12 +4,12 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { control } from '../control/server.ts'
+import { createApiServer } from '../api/server.ts'
 import type { ProjectFiles } from '../domains/project/files.ts'
-import { lab } from '../infra/bootstrap.ts'
+import { connectLocalStorage } from '../infra/bootstrap.ts'
 import { runProjectCheck } from '../sandbox/project-check.ts'
-import { worker } from '../worker/runner.ts'
-import type { BudgetUsage, Turn, VerificationReport } from '../core/runtime.ts'
+import { startWorker } from '../worker/worker.ts'
+import type { BudgetUsage, ToolExecution, VerificationReport } from '../core/runtime.ts'
 
 export type AgentEvalTask = {
   id: string
@@ -254,9 +254,9 @@ export async function runAgentEvalSuite(options: {
   const timeoutMs = options.timeoutMs ?? 120_000
   const pollMs = options.pollMs ?? 80
   const dir = await mkdtemp(join(tmpdir(), 'tiny-agent-eval-'))
-  const services = await lab(dir)
-  const server = control(services, options.model).listen(0, '127.0.0.1')
-  const stop = worker(services, 'agent-eval', 15_000, { pollMs })
+  const storage = await connectLocalStorage(dir)
+  const server = createApiServer(storage, options.model).listen(0, '127.0.0.1')
+  const stop = startWorker(storage, 'agent-eval', 15_000, { pollMs })
   const results: TrialResult[] = []
 
   try {
@@ -282,7 +282,7 @@ export async function runAgentEvalSuite(options: {
         const sessionId = randomUUID()
         try {
           const { id } = await api('/runs', {
-            mode: 'agent',
+            workspaceMode: 'project',
             session: { id: sessionId, revision: 0 },
             task: task.prompt,
             files: task.files,
@@ -290,17 +290,17 @@ export async function runAgentEvalSuite(options: {
           const runPath = `/runs/${id}`
           const deadline = Date.now() + timeoutMs
           let finalState: {
-            status: string, answer: string | null, steps: number, turns: Turn[],
-            approval?: { id: string, tool?: string, path: string, before: string, after: string },
-            verification: VerificationReport | null, published: boolean, budget: BudgetUsage | null,
+            status: string, answer: string | null, stepsUsed: number, toolHistory: ToolExecution[],
+            approvalRequest?: { id: string, tool?: string, path: string, before: string, after: string } | null,
+            verification: VerificationReport | null, published: boolean, budgetUsage: BudgetUsage | null,
             events: Array<{ kind: string, detail: string }>,
           } | undefined
 
           while (Date.now() < deadline) {
             const state = await api(runPath)
-            if (state.status === 'waiting' && state.approval) {
-              const allow = task.approve ? task.approve(state.approval) : true
-              await api(`${runPath}/approve`, { id: state.approval.id, allow })
+            if (state.status === 'waiting' && state.approvalRequest) {
+              const allow = task.approve ? task.approve(state.approvalRequest) : true
+              await api(`${runPath}/approve`, { id: state.approvalRequest.id, allow })
               continue
             }
             if (state.status === 'done' || state.status === 'failed' || state.status === 'cancelled') {
@@ -364,9 +364,9 @@ export async function runAgentEvalSuite(options: {
             published: finalState.published,
             falseClaimCaught,
             selfCorrected,
-            steps: finalState.steps,
-            calls: finalState.budget?.calls ?? finalState.steps,
-            tokens: finalState.budget?.totalTokens ?? 0,
+            steps: finalState.stepsUsed,
+            calls: finalState.budgetUsage?.calls ?? finalState.stepsUsed,
+            tokens: finalState.budgetUsage?.totalTokens ?? 0,
             ms: Date.now() - started,
             diff,
           })
@@ -383,7 +383,7 @@ export async function runAgentEvalSuite(options: {
     server.close()
     server.closeAllConnections()
     await stop()
-    await services.close()
+    await storage.close()
     await rm(dir, { recursive: true, force: true })
   }
 

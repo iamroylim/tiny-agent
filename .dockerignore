@@ -10,9 +10,9 @@
 !eval/
 !eval/suite.yaml
 !infra/
-!infra/cloud/
-!infra/cloud/objects-ready.ts
-!infra/cloud/check-objects.ts
+!infra/docker/
+!infra/docker/objects-ready.ts
+!infra/docker/check-objects.ts
 
 !docs/
 !docs/beginner/

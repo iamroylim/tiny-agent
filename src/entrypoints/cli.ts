@@ -2,12 +2,12 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
-import { gateway } from '../llm/gateway.ts'
-import { fixture, offline } from '../llm/model.ts'
-import { runLoop, startRun } from '../core/runtime.ts'
-import { openStore } from '../infra/local-store.ts'
+import { createModelCaller } from '../llm/gateway.ts'
+import { mockModel, sampleSumCode } from '../llm/model.ts'
+import { createLoopState, runAgentLoop } from '../core/runtime.ts'
+import { openStore } from '../cli/sqlite-store.ts'
 import { toolRunner } from '../core/tools.ts'
-import type { Approve } from '../infra/local-workspace.ts'
+import type { Approve } from '../cli/workspace.ts'
 
 const usage = `tiny-agent · Node.js 24+
   npm run demo
@@ -38,22 +38,27 @@ async function demo() {
   const root = mkdtempSync(join(tmpdir(), 'tiny-agent-'))
   try {
     const file = join(root, 'sum.js')
-    writeFileSync(file, fixture)
+    writeFileSync(file, sampleSumCode)
     const store = openStore(root, join(root, '.state'))
     try {
-      const state = startRun('Fix sum and verify two cases.', 'offline')
+      const loopState = createLoopState('Fix sum and verify two cases.', 'mock')
       const execute = toolRunner(root, async edit =>
         edit.path === 'sum.js' && edit.before === 'a - b' && edit.after === 'a + b')
-      console.log('Offline demo · scripted decisions, real tools, disposable sum.js')
-      const end = await runLoop(state, offline, async call => {
-        const result = await execute(call)
-        const detail = call.name === 'load_skill' ? 'fix-js' : result.text.trim()
-        console.log(call.name.padEnd(12), result.status, safe(detail))
-        return result
-      }, store)
-      if (end.reason !== 'done' || state.turns.length !== 5 || state.turns.at(-1)?.result.text !== 'true'
-        || readFileSync(file, 'utf8') !== fixture.replace('a - b', 'a + b')) throw new Error('Demo failed.')
-      console.log(end.answer, '·', state.steps, 'decisions ·', store.events(state.id).length, 'trace events')
+      console.log('Mock demo · scripted decisions, real tools, disposable sum.js')
+      const stopResult = await runAgentLoop(loopState, {
+        askModel: mockModel,
+        async executeTool(call) {
+          const result = await execute(call)
+          const detail = call.name === 'load_skill' ? 'fix-js' : result.text.trim()
+          console.log(call.name.padEnd(12), result.status, safe(detail))
+          return result
+        },
+        commitCheckpoint: state => store.save(state),
+        recordTrace: (id, event) => store.trace(id, event),
+      })
+      if (stopResult.reason !== 'done' || loopState.toolHistory.length !== 5 || loopState.toolHistory.at(-1)?.result.text !== 'true'
+        || readFileSync(file, 'utf8') !== sampleSumCode.replace('a - b', 'a + b')) throw new Error('Demo failed.')
+      console.log(stopResult.answer, '·', loopState.stepsUsed, 'steps ·', store.events(loopState.id).length, 'trace events')
     } finally {
       store.close()
     }
@@ -75,20 +80,25 @@ async function main([command, root, value, task, ...extra]: string[]) {
     if (command === 'forget') return store.remember('')
     if (command === 'memory') return console.log(safe(store.memory()))
     if (command === 'trace') {
-      store.load(value)
+      if (!store.hasRun(value)) throw new Error('Run not found in this project.')
       for (const event of store.events(value)) console.log(JSON.stringify(event))
       return
     }
-    const run = command === 'resume' ? store.load(value) : startRun(task, value, store.memory())
-    console.error('Run', run.id)
+    const loopState = command === 'resume' ? store.load(value) : createLoopState(task, value, store.memory())
+    console.error('Run', loopState.id)
     const execute = toolRunner(root, approve)
-    const result = await runLoop(run, gateway(run.model, { usage() {} }), async call => {
-      const result = await execute(call)
-      console.error(run.steps, safe(call.name), result.status)
-      return result
-    }, store)
-    console.log(safe(result.answer))
-    if (result.reason !== 'done') process.exitCode = 2
+    const stopResult = await runAgentLoop(loopState, {
+      askModel: createModelCaller(loopState.model, { usage() {} }),
+      async executeTool(call) {
+        const result = await execute(call)
+        console.error(loopState.stepsUsed, safe(call.name), result.status)
+        return result
+      },
+      commitCheckpoint: state => store.save(state),
+      recordTrace: (id, event) => store.trace(id, event),
+    })
+    console.log(safe(stopResult.answer))
+    if (stopResult.reason !== 'done') process.exitCode = 2
   } finally {
     store.close()
   }

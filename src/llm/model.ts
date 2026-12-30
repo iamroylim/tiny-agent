@@ -1,7 +1,10 @@
 import { z } from 'zod'
 import { modelTools } from '../core/tools.ts'
-import type { Call, Decide } from '../core/runtime.ts'
+import type { AskModel, ToolCall } from '../core/runtime.ts'
 import { buildReasoningBlock, createThinkSplitter, modelReasoningLimit, stripMessageReasoning, utf8Delta, type ThinkTagMode } from './reasoning.ts'
+import { buildModelInput, type ContextHooks } from '../core/context.ts'
+
+export { defaultSystemPrompt, promptMessages } from '../core/context.ts'
 
 // Wire guards are independent from the negotiated generation budget.
 export const modelTextLimit = 262_144
@@ -36,7 +39,7 @@ export function resolveTimeouts(override?: ModelTimeouts) {
   }
 }
 
-function createAttemptTimeout(parent: AbortSignal | undefined, timeouts?: ModelTimeouts) {
+function createTryTimeout(parent: AbortSignal | undefined, timeouts?: ModelTimeouts) {
   const { ttftMs, idleMs, totalMs } = resolveTimeouts(timeouts)
   const ctrl = new AbortController()
   const totalTimer = setTimeout(() => ctrl.abort(new DOMException('Model total timeout.', 'TimeoutError')), totalMs)
@@ -62,12 +65,12 @@ export async function requestModel(
   request: typeof fetch, url: string, init: RequestInit & { body: string },
   provider: Provider, model: string, wire: ModelWireHook | undefined,
   read: (res: Response, sample?: { format: WireFormat, frame: (value: unknown) => void },
-    signal?: AbortSignal, onChunk?: () => void) => ReturnType<Decide>,
+    signal?: AbortSignal, onChunk?: () => void) => ReturnType<AskModel>,
   timeouts?: ModelTimeouts,
-): ReturnType<Decide> {
+): ReturnType<AskModel> {
   if (!wire) {
     init.signal?.throwIfAborted()
-    const guard = createAttemptTimeout(init.signal ?? undefined, timeouts)
+    const guard = createTryTimeout(init.signal ?? undefined, timeouts)
     let response: Response | undefined
     try {
       const res = await request(url, { ...init, signal: guard.signal })
@@ -82,12 +85,11 @@ export async function requestModel(
   }
 
   const emit = async (packet: ModelWire) => {
-    try { await wire(packet) } catch { /* The observer cannot fail a model attempt. */ }
+    try { await wire(packet) } catch { /* The observer cannot fail a model call. */ }
   }
   const first: unknown[] = []
   const last: unknown[] = []
   let omitted = 0
-  // A transport failure before a Response has no HTTP status.
   let http = 0
   const sample = {
     format: 'error' as WireFormat,
@@ -106,7 +108,7 @@ export async function requestModel(
   if (Array.isArray(requestBody.messages)) requestBody.messages = stripMessageReasoning(requestBody.messages)
   await emit({ kind: 'request', provider, model, body: requestBody })
   init.signal?.throwIfAborted()
-  const guard = createAttemptTimeout(init.signal ?? undefined, timeouts)
+  const guard = createTryTimeout(init.signal ?? undefined, timeouts)
   let response: Response | undefined
   try {
     const res = await request(url, { ...init, signal: guard.signal })
@@ -119,9 +121,10 @@ export async function requestModel(
     throw guard.signal.aborted ? guard.signal.reason : error
   } finally {
     guard.clear()
-    // A consumer may mutate a packet. Keep nested tool arguments owned by the decision.
-    await emit({ kind: 'response', provider, model, http, format: sample.format,
-      frames: structuredClone([...first, ...last]), omitted })
+    await emit({
+      kind: 'response', provider, model, http, format: sample.format,
+      frames: structuredClone([...first, ...last]), omitted,
+    })
   }
 }
 
@@ -143,9 +146,6 @@ const response = counts.extend({
 const frame = counts.extend({
   done: z.boolean(), done_reason: z.string().optional(), message: message.optional(), error: z.never().optional(),
 })
-
-export { defaultSystemPrompt, promptMessages } from '../core/context.ts'
-import { compile, type ContextHooks } from '../core/context.ts'
 
 export function parseModelJson(text: string): unknown {
   try { return JSON.parse(text) } catch { return undefined }
@@ -358,25 +358,25 @@ export function ollama(
     wire?: ModelWireHook, timeouts?: ModelTimeouts, onRequest?: () => void | Promise<void>,
     think?: boolean, interleavedThinking?: boolean, thinkTagMode?: ThinkTagMode,
   } = {},
-): Decide {
+): AskModel {
   return async context => {
-    const {plain,delta,thinking,signal,wire,timeouts,think,interleavedThinking,thinkTagMode} = hooks
-    const compileHooks = interleavedThinking ? { ...hooks, reasoningReplay: { enabled: true, model } } : hooks
-    const compiled = plain ? null : await compile(context,modelTools(context.enabledTools,context.project,!!context.personal),'ollama',compileHooks)
-    const messages = compiled?.messages ?? [{ role: 'user', content: context.task }]
-    const options = compiled && { ...(model === 'qwen3:4b-instruct' ? {temperature:0.1} : {}), num_ctx:compiled.report.window,num_predict:compiled.report.outputReserve }
+    const { plain, delta, thinking, signal, wire, timeouts, think, interleavedThinking, thinkTagMode } = hooks
+    const buildHooks = interleavedThinking ? { ...hooks, reasoningReplay: { enabled: true, model } } : hooks
+    const prepared = plain ? null : await buildModelInput(context, modelTools(context.enabledTools, context.isProject), 'ollama', buildHooks)
+    const messages = prepared?.messages ?? [{ role: 'user', content: context.task }]
+    const options = prepared && { ...(model === 'qwen3:4b-instruct' ? { temperature: 0.1 } : {}), num_ctx: prepared.report.window, num_predict: prepared.report.outputReserve }
     signal?.throwIfAborted()
     await hooks.onRequest?.()
     const targetUrl = endpoint.endsWith('/api/chat') ? endpoint : new URL('/api/chat', endpoint).href
     return requestModel(request, targetUrl, {
       method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        model, messages, tools:compiled?.tools, options:options ?? undefined,
+        model, messages, tools: prepared?.tools, options: options ?? undefined,
         ...(think !== undefined ? { think } : {}),
         stream: Boolean(delta),
       }), signal,
-    }, 'ollama', model, wire, async (res, sample, attemptSignal, onChunk) => {
-      const activeSignal = attemptSignal ?? signal!
+    }, 'ollama', model, wire, async (res, sample, trySignal, onChunk) => {
+      const activeSignal = trySignal ?? signal!
       if (!res.ok) throw new Error('Ollama HTTP ' + res.status)
       const ndjson = delta && res.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json'
       if (sample) sample.format = ndjson ? 'ndjson' : 'json'
@@ -437,37 +437,47 @@ export function ollama(
   }
 }
 
-export const fixture = 'function sum(a, b) { return a - b }\n'
-const path = 'sum.js'
-const script: Call[] = [
+export const sampleSumCode = 'function sum(a, b) { return a - b }\n'
+export const sampleFiles = { 'sum.js': sampleSumCode } as const
+const samplePath = 'sum.js'
+const sampleScript: ToolCall[] = [
   { name: 'load_skill', args: { name: 'fix-js' } },
-  { name: 'read_file', args: { path } },
-  { name: 'check_js', args: { path, expression: 'sum(2, 3)' } },
-  { name: 'edit_file', args: { path, before: 'a - b', after: 'a + b' } },
-  { name: 'check_js', args: { path, expression: 'sum(2, 3) === 5 && sum(-2, 2) === 0' } },
+  { name: 'read_file', args: { path: samplePath } },
+  { name: 'check_js', args: { path: samplePath, expression: 'sum(2, 3)' } },
+  { name: 'edit_file', args: { path: samplePath, before: 'a - b', after: 'a + b' } },
+  { name: 'check_js', args: { path: samplePath, expression: 'sum(2, 3) === 5 && sum(-2, 2) === 0' } },
 ]
 
-export const offline: Decide = async ({ turns, enabledTools }) => {
-  const last = turns.at(-1)?.result
+export const mockModel: AskModel = async ({ toolHistory, enabledTools }) => {
+  const last = toolHistory.at(-1)?.result
   if (last && last.status !== 'ok') return { answer: 'Stopped: ' + last.text }
   const planned = enabledTools?.includes('update_plan')
   const delegated = enabledTools?.includes('delegate_agents')
-  const plan = (done:boolean) => ({name:'update_plan',args:{revision:done ? 1 : 0,
-    items:[{id:'fix',title:'修复并验证 sum.js',status:done?'completed':'in_progress'}]}})
-  const updates = turns.filter(t=>t.call.name==='update_plan').length
+  const plan = (done: boolean) => ({
+    name: 'update_plan',
+    args: { revision: done ? 1 : 0, items: [{ id: 'fix', title: '修复并验证 sum.js', status: done ? 'completed' : 'in_progress' }] },
+  })
+  const updates = toolHistory.filter(t => t.call.name === 'update_plan').length
   if (planned && !updates) return plan(false)
-  if (delegated && !turns.some(t=>t.call.name==='delegate_agents')) return {name:'delegate_agents',args:{tasks:[
-    {id:'positive',task:'检查正数相加',offlineCheck:'sum(2,3) === 5'},
-    {id:'negative',task:'检查负数相消',offlineCheck:'sum(-2,2) === 0'},
-  ]}}
-  turns = turns.filter(t=>!['update_plan','delegate_agents'].includes(t.call.name))
-  const receipt = turns.at(-1)?.result
-  if (planned && updates===1 && receipt?.text==='true' && turns.length>=4) return plan(true)
-  if (turns.length === 3 && receipt?.text === '5') return script[4]
-  if (turns.length === 4 && turns.at(-1)?.call.name === 'check_js') {
+  if (delegated && !toolHistory.some(t => t.call.name === 'delegate_agents')) {
+    return {
+      name: 'delegate_agents',
+      args: {
+        tasks: [
+          { id: 'positive', task: '检查正数相加', mockCheck: 'sum(2,3) === 5' },
+          { id: 'negative', task: '检查负数相消', mockCheck: 'sum(-2,2) === 0' },
+        ],
+      },
+    }
+  }
+  const coreHistory = toolHistory.filter(t => !['update_plan', 'delegate_agents'].includes(t.call.name))
+  const receipt = coreHistory.at(-1)?.result
+  if (planned && updates === 1 && receipt?.text === 'true' && coreHistory.length >= 4) return plan(true)
+  if (coreHistory.length === 3 && receipt?.text === '5') return sampleScript[4]
+  if (coreHistory.length === 4 && coreHistory.at(-1)?.call.name === 'check_js') {
     return { answer: receipt?.text === 'true' ? 'Verified existing sum.' : 'Verification failed.' }
   }
-  if (turns.length === 3 && receipt?.text !== '-1') return { answer: 'Unexpected baseline.' }
-  if (turns.length < script.length) return script[turns.length]
+  if (coreHistory.length === 3 && receipt?.text !== '-1') return { answer: 'Unexpected baseline.' }
+  if (coreHistory.length < sampleScript.length) return sampleScript[coreHistory.length]
   return { answer: receipt?.text === 'true' ? 'Verified both cases.' : 'Verification failed.' }
 }

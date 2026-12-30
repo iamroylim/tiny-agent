@@ -6,7 +6,7 @@ const childStatuses = {
   budget: '步数耗尽', repeat: '重复调用', stalled: '无新进展',
 }
 
-export function renderTeam(container, turns = []) {
+export function renderTeam(container, toolHistory = []) {
   const doc = container.ownerDocument
   const element = (tag, text) => {
     const node = doc.createElement(tag)
@@ -16,7 +16,7 @@ export function renderTeam(container, turns = []) {
   const sections = doc.createDocumentFragment()
   let plan
   const batches = []
-  for (const { call, result } of turns) {
+  for (const { call, result } of toolHistory) {
     if (call.name !== 'update_plan' && call.name !== 'delegate_agents') continue
     let receipt
     try { receipt = JSON.parse(result.text) } catch { continue }
@@ -46,8 +46,8 @@ export function renderTeam(container, turns = []) {
       for (const child of batch) {
         if (!child || typeof child.id !== 'string' || !Object.hasOwn(childStatuses, child.status)) continue
         const detail = element('details')
-        const offline = child.mode === 'offline-check' ? ' · 离线检查' : ''
-        detail.append(element('summary', `${child.id} · ${childStatuses[child.status]}${offline}`))
+        const mock = child.mode === 'mock-check' ? ' · 模拟检查' : ''
+        detail.append(element('summary', `${child.id} · ${childStatuses[child.status]}${mock}`))
         if (typeof child.answer === 'string') detail.append(element('pre', child.answer))
         section.append(detail)
       }

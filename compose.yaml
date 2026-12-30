@@ -1,9 +1,9 @@
-name: tiny-agent-lab
+name: tiny-agent
 x-s3: &s3
-  TINY_BUCKET: tinylab
+  TINY_BUCKET: tiny-agent
   TINY_S3_URL: http://objects:8333
   TINY_S3_ID: tiny-local
-  TINY_S3_SECRET: ${TINY_LAB_SECRET:?Start with npm run cloud}
+  TINY_S3_SECRET: ${TINY_DOCKER_SECRET:?Start with npm run docker}
 x-app: &app
   build: .
   init: true
@@ -17,7 +17,7 @@ x-service: &service
   environment:
     <<: *s3
     TINY_BIND: 0.0.0.0
-    TINY_MODEL: offline
+    TINY_MODEL: mock
     TINY_PG_URL: postgresql://postgres@pg:5432/postgres
     TINY_REDIS_URL: redis://redis:6379
   depends_on:
@@ -39,26 +39,26 @@ services:
       retries: 30
   objects:
     image: chrislusf/seaweedfs:4.59
-    command: ["mini", "-dir=/data", "-bucket=tinylab", "-admin.ui=false", "-mq.broker=false", "-master.telemetry=false", "-master.volumeSizeLimitMB=32", "-volume.max=8"]
+    command: ["mini", "-dir=/data", "-bucket=tiny-agent", "-admin.ui=false", "-mq.broker=false", "-master.telemetry=false", "-master.volumeSizeLimitMB=32", "-volume.max=8"]
     environment:
       AWS_ACCESS_KEY_ID: tiny-local
-      AWS_SECRET_ACCESS_KEY: ${TINY_LAB_SECRET:?Start with npm run cloud}
+      AWS_SECRET_ACCESS_KEY: ${TINY_DOCKER_SECRET:?Start with npm run docker}
     volumes: ["objects:/data"]
   objects-ready:
     <<: *app
-    entrypoint: ["node", "infra/cloud/objects-ready.ts"]
+    entrypoint: ["node", "infra/docker/objects-ready.ts"]
     environment: *s3
     depends_on:
       objects: {condition: service_started}
   redis:
     image: redis:7.4-alpine
     command: ["redis-server", "--save", "", "--appendonly", "no"]
-  control:
+  api:
     <<: *service
-    command: ["control"]
+    command: ["api"]
     ports:
       - target: 4317
-        published: "${TINY_LAB_PORT:-4317}"
+        published: "${TINY_DOCKER_PORT:-4317}"
         host_ip: 127.0.0.1
   worker:
     <<: *service

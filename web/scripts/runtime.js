@@ -72,7 +72,7 @@ export async function runtimePanel(view, api) {
           <div class="budget-grid">${Object.entries(budgets).map(([key,[label,min,max]])=>`<label>${label}<input type="number" name="${key}" min="${min}" max="${max}" step="1" required></label>`).join('')}</div>
           <label class="row">计数器<select name="tokenizer"><option>o200k_base</option><option>cl100k_base</option><option value="utf8">UTF-8 字节估算</option></select></label>
           <label class="row">摘要方式<select name="summarizer"><option value="extract">本地摘录</option><option value="model">模型摘要，失败回退摘录</option></select></label>
-          <small>模型摘要会额外调用同一本机模型，独立限时，无工具权限。离线模式使用摘录。</small>
+          <small>模型摘要会额外调用同一本机模型，独立限时，无工具权限。mock 模式使用摘录。</small>
           <p id="rt-budget" class="muted"></p>
           <div class="row"><button type="button" id="rt-lab">试算 20 轮与 240 轮</button><small>不保存 · 不调用模型</small></div>
           <div id="rt-result" aria-live="polite"></div>
@@ -91,7 +91,7 @@ export async function runtimePanel(view, api) {
           </fieldset>
           <p class="muted" id="rt-policy"></p>
           <div class="rt-tools">${switches}</div>
-          <p class="muted">禁用在分发前生效。子任务只能使用免审批的只读工具。<br>${state.shell?'隔离 Shell 后端可用。':'隔离 Shell 默认关闭，需在 Worker 配置受支持的沙箱后端。'}</p>
+          <p class="muted">禁用在分发前生效。子任务只能使用免审批的只读工具。<br>${state.projectShell ? '单文件与多文件项目隔离 Shell 后端均可用。' : state.shell ? '单文件隔离 Shell 后端可用（多文件项目 Shell 需开启 Seatbelt 或 Bubblewrap）。' : '隔离 Shell 默认关闭，需在 Worker 配置受支持的沙箱后端。'}</p>
         </section>
         <section class="panel rt-trial"><div class="row"><h2 id="rt-model"></h2><button type="submit" id="rt-run">去运行任务 →</button></div>
           <p id="rt-example"></p>
@@ -115,8 +115,8 @@ export async function runtimePanel(view, api) {
     Object.keys(budgets).forEach((key,index)=>{ field(key).value=presets[button.dataset.budget][index] })
     update()
   }
-  const offline = model === 'offline'
-  el('model').textContent = offline ? '离线修复实验' : '当前模型 · ' + model
+  const mock = model === 'mock'
+  el('model').textContent = mock ? '离线修复实验 (mock)' : '当前模型 · ' + model
 
   function read() {
     return {
@@ -190,9 +190,9 @@ export async function runtimePanel(view, api) {
     message(!valid ? '请检查数值范围，并填写系统提示词。' : changed ? '有未保存的更改。' : '', !valid)
     const preview = { ...draft, permission: editable ? 'ask' : 'read-only', enabledTools }
     el('preview').textContent = valid ? JSON.stringify(preview, null, 2) : '请先修正配置。'
-    el('example').textContent = offline
-      ? '离线脚本不读取提示词，仍受步数和权限限制。' + (valid ? predict(preview) : '')
-      : '实际预算受模型部署上限约束，请在「上下文工程」核对每步输入。' + (model==='qwen3:4b-instruct' ? ' 当前本地模型最多使用 16,384 窗口，预留输出最多 4,096。' : '')
+    el('example').textContent = mock
+      ? '模拟脚本不读取提示词，仍受步数和权限限制。' + (valid ? predict(preview) : '')
+      : '实际预算受模型部署上限约束，请在「运行透视 · 窗口」核对每步输入。' + (model==='qwen3:4b-instruct' ? ' 当前本地模型最多使用 16,384 窗口，预留输出最多 4,096。' : '')
   }
   function fill(config) {
     for (const name of [...Object.keys(limits),'systemPrompt','permission']) field(name).value = config[name]

@@ -8,6 +8,6 @@ COPY skills ./skills
 COPY web ./web
 COPY docs/beginner ./docs/beginner
 COPY eval/suite.yaml ./eval/suite.yaml
-COPY infra/cloud/objects-ready.ts infra/cloud/check-objects.ts ./infra/cloud/
+COPY infra/docker/objects-ready.ts infra/docker/check-objects.ts ./infra/docker/
 USER node
-ENTRYPOINT ["node", "src/entrypoints/server.ts"]
+ENTRYPOINT ["node", "src/entrypoints/start.ts"]

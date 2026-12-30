@@ -10,10 +10,31 @@ const raw=value=>'<pre>'+esc(JSON.stringify(value,null,2))+'</pre>'
 const metric=(label,value)=>'<div><small>'+esc(label)+'</small><b>'+esc(value??'—')+'</b></div>'
 const clock=value=>new Date(value).toLocaleTimeString('zh-CN',{hour12:false})
 const stopped=state=>['done','cancelled','failed'].includes(state)
-const watchDefaults=['run.steps','run.turns.length','run.pending','prior','last.length','matches','连续相同提议','blocked','count','run.end.reason']
-const hints={连续相同提议:'含本次，按末尾匹配数计算',prior:'需要比较的历史调用次数',matches:'逐项签名比较',blocked:'本次是否拦截',count:'连续无新证据次数',distinct:'不同结果数',candidate:'本次规范化签名'}
-const labels={claim:'领取任务',dispatch:'预留步骤',model:'模型决策',tool:'工具回执',published:'发布工作区',
-  'flow.worker.objects.read':'读取检查点','flow.worker.objects.write':'写入检查点','flow.control.objects.read':'审批读取'}
+const watchDefaults = [
+  'loopState.stepsUsed', 'loopState.toolHistory.length', 'loopState.pendingToolCall', 'prior',
+  'recent.length', 'matches', '连续相同提议', 'blocked', 'repeatedResults', 'loopState.stopResult.reason',
+]
+const hints = {
+  连续相同提议: '含本次，按末尾匹配数计算',
+  prior: '需要比较的历史调用次数',
+  matches: '逐项签名比较',
+  blocked: '本次是否拦截',
+  repeatedResults: '连续无新证据次数',
+  distinctResults: '不同结果数',
+  candidate: '本次规范化签名',
+}
+const sourcePaths = {
+  runtime: 'src/core/runtime.ts',
+  context: 'src/core/context.ts',
+  model: 'src/llm/model.ts',
+  db: 'src/infra/db.ts',
+  worker: 'src/worker/worker.ts',
+}
+const labels = {
+  claim: '领取任务', step_reserved: '预留步骤', model: '模型决策', tool: '工具回执',
+  session_head_advanced: '发布工作区', requeued: '重新入队',
+  'flow.worker.objects.read': '读取检查点', 'flow.worker.objects.write': '写入检查点', 'flow.api.objects.read': '审批读取',
+}
 const caption=f=>f.legacy?(labels[f.phase]??title(f.phase)):title(f.phase)
 const lineLabel=(f,i)=>(i+1)+' · '+(f.step?'第 '+f.step+' 步 / ':'')+caption(f)
 
@@ -78,10 +99,13 @@ export async function debugPanel(view,api,selected) {
   const endpoint=path+'/debug'
   const [sources,initial]=await Promise.all([api('/debug/sources'),api(endpoint)])
   if(!view.isConnected) return
-  const {run,backend}=initial
-  const labels={...names,pg:backend==='lab'?'PGlite · 账本':'PostgreSQL',
-    objects:backend==='lab'?'对象 · 本地文件':backend==='oss'?'OSS':'S3',
-    redis:initial.redis?'Redis':'Redis · 未连接'}
+  const { run, database, storageBackend } = initial
+  const labels = {
+    ...names,
+    pg: database === 'pglite' ? 'PGlite · 账本' : 'PostgreSQL',
+    objects: storageBackend === 'local' ? '对象 · 本地文件' : storageBackend === 'oss' ? 'OSS' : 'S3',
+    redis: initial.redis ? 'Redis' : 'Redis · 未连接',
+  }
   view.className='db-view'
   view.innerHTML=layout
   const el=name=>view.querySelector('[data-d="'+name+'"]')
@@ -101,7 +125,7 @@ export async function debugPanel(view,api,selected) {
   let poll,play,following=true,disposed=false,serial=0,renderId=0,treeId=0,busy=false
   const watched=new Set(watchDefaults)
   const cache=new Map()
-  const points=new Set(initial.control.points)
+  const breakpoints = new Set(initial.control.breakpoints)
   const alive=()=>!disposed && view.isConnected
   const map=stage(el('scene'),choose,pick,labels)
   on('reset',()=>map.reset())
@@ -141,41 +165,45 @@ export async function debugPanel(view,api,selected) {
       wires.pop()
       pick(wires.length?0:-1)
     } else map.draw(entity,wires,wire)
-    const {phase,epoch,step,seq,at,status,snapshot,payload}=current
-    const s=payload?.state??{}
-    const {run,settings,attempts}=data
-    const attempt=attempts.find(item=>item.epoch===epoch)
-    const info={seq,phase,epoch,step,at,status,snapshot}
-    let detail,scope='当前帧'
-    put('tree','正在读取…')
+    const { phase, lease_version: leaseVersion, step, seq, at, status, checkpoint_path: checkpointPath, payload } = current
+    const s = payload?.state ?? {}
+    const { run, settings, leases } = data
+    const lease = leases.find(item => item.lease_version === leaseVersion)
+    const info = { seq, phase, leaseVersion, step, at, status, checkpointPath }
+    let detail, scope = '当前帧'
+    put('tree', '正在读取…')
     try {
-      if(['memory','pg','redis','sandbox','objects'].includes(key)) {
-        const kind=key==='memory'?'guidance':key
-        const useKey=kind==='objects' && snapshot
-        const query='?kind='+kind+(useKey?'&key='+encodeURIComponent(snapshot):'')
-        const res=await api(path+'/inspect'+query)
-        if(version!==treeId || !alive()) return
-        if(manual && ['pg','objects','redis'].includes(key) && (key!=='redis'||res.status==='read')) {
-          wires.push({a:key,b:'control',query:true,short:'实时查询',data:useKey?res.object:res})
-          pick(wires.length-1)
+      if (['memory', 'pg', 'redis', 'sandbox', 'objects'].includes(key)) {
+        const kind = key === 'memory' ? 'guidance' : key
+        const usePath = kind === 'objects' && checkpointPath
+        const query = '?kind=' + kind + (usePath ? '&objectPath=' + encodeURIComponent(checkpointPath) : '')
+        const res = await api(path + '/inspect' + query)
+        if (version !== treeId || !alive()) return
+        if (manual && ['pg', 'objects', 'redis'].includes(key) && (key !== 'redis' || res.status === 'read')) {
+          wires.push({ a: key, b: 'api', query: true, short: '实时查询', data: usePath ? res.object : res })
+          pick(wires.length - 1)
         }
-        scope=useKey?'该帧的检查点':key==='memory'?'开局资料与已提交调用':'当前存储快照'
-        detail=useKey?res.object:key==='memory'?res.value:key==='sandbox'?{attempt,frame:s.input?{input:s.input,output:s.output}:undefined,workspace:res}:res
-      } else if(key==='worker') {
-        detail={...info,locals:s,attemptRecord:attempt}
-      } else if(key==='control') {
-        detail={session_id:run.sessionId,run_id:run.id,task:run.task,frame:info,decision:payload?.decision,approvalId:payload?.approvalId}
-      } else if(key==='tools') {
-        detail={enabledTools:settings.enabledTools,askTools:settings.askTools,permission:settings.permission,
-          pending:s.pending,call:s.call,enabled:s.enabled,ask:s.ask,decision:s.decision,result:s.result}
+        scope = usePath ? '该帧的检查点' : key === 'memory' ? '开局资料与已提交调用' : '当前存储快照'
+        detail = usePath ? res.object : key === 'memory' ? res.value : key === 'sandbox' ? { lease, frame: s.input ? { input: s.input, output: s.output } : undefined, workspace: res } : res
+      } else if (key === 'worker') {
+        detail = { ...info, locals: s, leaseRecord: lease }
+      } else if (key === 'api') {
+        detail = { session_id: run.sessionId, run_id: run.id, task: run.task, frame: info, approvalAllowed: payload?.approvalAllowed, approvalId: payload?.approvalId }
+      } else if (key === 'tools') {
+        detail = {
+          enabledTools: settings.enabledTools, askTools: settings.askTools, permission: settings.permission,
+          pendingToolCall: s.pendingToolCall, call: s.call, enabled: s.enabled, ask: s.ask, approvalAllowed: s.approvalAllowed, result: s.result,
+        }
       } else {
-        const accept={guard:['compare'],llm:['request','response'],model:['context','request','response'],context:['context']}[key]
-        const found=frames.slice(0,cursor+1).findLast(f=>!f.legacy && f.step===step && accept.includes(f.phase))
-        const observed=found && (await load(found))?.payload.state
-        scope=found?'第 '+step+' 步 · '+title(found.phase):'此步尚无对应记录'
-        detail=key==='guard'?{repeatLimit:settings.repeatLimit,stallLimit:settings.stallLimit,
-          count:s.count,distinct:s.distinct,comparison:observed}:key==='context'?observed:
-          {configured:run.model,attempt:observed?.attempt,packet:observed?.packet,report:observed?.report}
+        const accept = { guard: ['check-repeat-call'], llm: ['request', 'response'], model: ['context', 'request', 'response'], context: ['context'] }[key]
+        const found = frames.slice(0, cursor + 1).findLast(f => !f.legacy && f.step === step && accept.includes(f.phase))
+        const observed = found && (await load(found))?.payload.state
+        scope = found ? '第 ' + step + ' 步 · ' + title(found.phase) : '此步尚无对应记录'
+        detail = key === 'guard' ? {
+          repeatLimit: settings.repeatLimit, stallLimit: settings.stallLimit,
+          repeatedResults: s.repeatedResults, distinctResults: s.distinctResults, comparison: observed,
+        } : key === 'context' ? observed :
+          { configured: run.model, routeTry: observed?.routeTry, packet: observed?.packet, report: observed?.report }
       }
       if(version!==treeId || !alive()) return
       el('tree').innerHTML='<small>'+esc(scope)+'</small>'+tree(labels[key],detail??null)
@@ -204,63 +232,63 @@ export async function debugPanel(view,api,selected) {
   }
   el('watch').onchange=e=>{if(e.target.value) {watched.add(e.target.value);drawWatch()}}
   function drawPoints() {
-    el('breaks').innerHTML='<b>断点</b>'+breakable.map(key=>`<button data-point="${key}" aria-pressed="${points.has(key)}" ${busy?'disabled':''}>${esc(title(key))}</button>`).join('')
-    for(const b of el('source').querySelectorAll('button[data-point]')) {
-      b.setAttribute('aria-pressed',String(points.has(b.dataset.point)))
-      b.disabled=busy
+    el('breaks').innerHTML = '<b>断点</b>' + breakable.map(key => `<button data-point="${key}" aria-pressed="${breakpoints.has(key)}" ${busy ? 'disabled' : ''}>${esc(title(key))}</button>`).join('')
+    for (const b of el('source').querySelectorAll('button[data-point]')) {
+      b.setAttribute('aria-pressed', String(breakpoints.has(b.dataset.point)))
+      b.disabled = busy
     }
-    el('jump').disabled=!frames.slice(cursor+1).some(f=>!f.legacy && points.has(f.phase))
+    el('jump').disabled = !frames.slice(cursor + 1).some(f => !f.legacy && breakpoints.has(f.phase))
   }
   function drawSource(variable) {
-    const box=el('source')
-    const {file,lines,line}=origin(sources,current.legacy?'':current.phase,variable)
-    put('file',file?'src/'+file+'.ts'+(variable?' · '+variable:''):'对应源码')
-    el('return').hidden=!variable
-    put('line',line<0?'没有行号记录':'第 '+(line+1)+' 行')
-    if(line<0) { put('source','未采集该执行位置。'); return }
-    const stops=new Map(breakable.map(key=>[origin(sources,key).line,key]))
-    const locals=variables(current,data.settings)
-    const code=lines.map((value,i)=>{
-      const point=file==='runtime' && stops.get(i)
-      const gutter=point?`<button data-point="${point}" title="切换断点 · ${title(point)}">${i+1}</button>`:'<span>'+(i+1)+'</span>'
-      const content=esc(value).replace(/\b[A-Za-z]+(?:\.[A-Za-z]+)*\b/g,word=>
-        Object.hasOwn(locals,word)?`<button data-pin="${word}" title="监视 ${word}">${word}</button>`:word)
-      return '<div '+(i===line?'class="db-line"':'')+'>'+gutter+'<code>'+content+'</code></div>'
+    const box = el('source')
+    const { file, lines, line } = origin(sources, current.legacy ? '' : current.phase, variable)
+    put('file', file ? (sourcePaths[file] ?? 'src/' + file + '.ts') + (variable ? ' · ' + variable : '') : '对应源码')
+    el('return').hidden = !variable
+    put('line', line < 0 ? '没有行号记录' : '第 ' + (line + 1) + ' 行')
+    if (line < 0) { put('source', '未采集该执行位置。'); return }
+    const stops = new Map(breakable.map(key => [origin(sources, key).line, key]))
+    const locals = variables(current, data.settings)
+    const code = lines.map((value, i) => {
+      const point = file === 'runtime' && stops.get(i)
+      const gutter = point ? `<button data-point="${point}" title="切换断点 · ${title(point)}">${i + 1}</button>` : '<span>' + (i + 1) + '</span>'
+      const content = esc(value).replace(/\b[A-Za-z]+(?:\.[A-Za-z]+)*\b/g, word =>
+        Object.hasOwn(locals, word) ? `<button data-pin="${word}" title="监视 ${word}">${word}</button>` : word)
+      return '<div ' + (i === line ? 'class="db-line"' : '') + '>' + gutter + '<code>' + content + '</code></div>'
     })
-    box.innerHTML=code.join('')
-    const highlighted=box.querySelector('.db-line')
-    box.scrollTop=highlighted.offsetTop-(box.clientHeight-highlighted.offsetHeight)/2
-    box.scrollLeft=0
+    box.innerHTML = code.join('')
+    const highlighted = box.querySelector('.db-line')
+    box.scrollTop = highlighted.offsetTop - (box.clientHeight - highlighted.offsetHeight) / 2
+    box.scrollLeft = 0
   }
-  on('return',()=>{drawSource();drawPoints()})
-  el('source').onclick=el('breaks').onclick=e=>{
-    const {point,pin}=e.target.dataset
-    if(pin) { watched.add(pin);drawWatch() }
-    if(point && !busy) {
-      if(points.has(point)) points.delete(point)
-      else points.add(point)
+  on('return', () => { drawSource(); drawPoints() })
+  el('source').onclick = el('breaks').onclick = e => {
+    const { point, pin } = e.target.dataset
+    if (pin) { watched.add(pin); drawWatch() }
+    if (point && !busy) {
+      if (breakpoints.has(point)) breakpoints.delete(point)
+      else breakpoints.add(point)
       drawPoints()
-      if(data.run.active) void send('breakpoints')
+      if (data.run.active) void send('breakpoints')
     }
   }
 
   function controls() {
-    const {run,control}=data
-    const held=control.held!=null
-    const live=run.active && !busy
-    put('live',held?'Worker 暂停中':states[run.status]??run.status)
-    put('hint',held?'停在第 '+(frames.findIndex(f=>!f.legacy && f.seq===control.held)+1)+' 帧 · '+
-      Math.max(0,Math.ceil((Date.parse(control.expiresAt)-Date.now())/1000))+' 秒后自动继续':
-      control.stepping?'已请求暂停，等待下一个安全点':data.legacy?'旧任务只保留事件。新建任务可查看局部变量和报文。':
-      run.active?'下方时间轴只控制回放':'第 '+run.steps+' 步 · '+(stopped(run.status)?'可逐帧回放':'等待下一次状态变更'))
-    el('step').hidden=!held
-    el('step').disabled=!live
-    el('continue').hidden=!held && !control.stepping
-    el('continue').disabled=!live
-    el('pause').hidden=!run.active || held || control.stepping
-    el('pause').disabled=!live
-    el('action').hidden=!['waiting','paused'].includes(run.status)
-    put('action',run.status==='waiting'?'去审批 ↗':'去对话页恢复 ↗')
+    const { run, control } = data
+    const held = control.pausedFrameSeq != null
+    const live = run.active && !busy
+    put('live', held ? 'Worker 暂停中' : states[run.status] ?? run.status)
+    put('hint', held ? '停在第 ' + (frames.findIndex(f => !f.legacy && f.seq === control.pausedFrameSeq) + 1) + ' 帧 · ' +
+      Math.max(0, Math.ceil((Date.parse(control.expiresAt) - Date.now()) / 1000)) + ' 秒后自动继续' :
+      control.pauseAtNextBreakpoint ? '已请求暂停，等待下一个安全点' : data.legacy ? '旧任务只保留事件。新建任务可查看局部变量和报文。' :
+      run.active ? '下方时间轴只控制回放' : '第 ' + run.stepsUsed + ' 步 · ' + (stopped(run.status) ? '可逐帧回放' : '等待下一次状态变更'))
+    el('step').hidden = !held
+    el('step').disabled = !live
+    el('continue').hidden = !held && !control.pauseAtNextBreakpoint
+    el('continue').disabled = !live
+    el('pause').hidden = !run.active || held || control.pauseAtNextBreakpoint
+    el('pause').disabled = !live
+    el('action').hidden = !['waiting', 'paused'].includes(run.status)
+    put('action', run.status === 'waiting' ? '去审批 ↗' : '去对话页恢复 ↗')
   }
   function player() {
     el('start').disabled=el('prev').disabled=cursor<=0
@@ -283,13 +311,14 @@ export async function debugPanel(view,api,selected) {
       const pair=await Promise.all([load(frames[cursor]),load(frames[cursor-1])])
       if(!alive() || version!==renderId) return
       ;[current,previous]=pair
-      const {step,phase,epoch,at,payload,legacy}=current
-      const s=payload?.state
-      const count=s?.turns??frames.slice(0,cursor+1).findLast(f=>f.turns!=null)?.turns
-      el('metrics').innerHTML=metric('决策步数 · Step',step==null?'—':step+' / '+data.settings.maxSteps)+
-        metric('已提交工具 · Turns',count)+metric('执行轮次 · Epoch',epoch)+
-        metric('连续相同提议',Array.isArray(s?.matches)?repeated(s.matches)+' / '+data.settings.repeatLimit:'—')+
-        metric('连续无新证据',s?.count==null?'—':s.count+' / '+data.settings.stallLimit)
+      const { step, phase, lease_version: leaseVersion, at, payload, legacy } = current
+      const s = payload?.state
+      const toolCount = s?.toolHistoryCount ?? frames.slice(0, cursor + 1).findLast(f => f.tool_history_count != null)?.tool_history_count
+      el('metrics').innerHTML = metric('决策步数 · Step', step == null ? '—' : step + ' / ' + data.settings.maxSteps) +
+        metric('已提交工具 · Tools', toolCount) +
+        metric('租约版本 · Lease', leaseVersion == null ? '—' : 'v' + leaseVersion) +
+        metric('连续相同提议', Array.isArray(s?.matches) ? repeated(s.matches) + ' / ' + data.settings.repeatLimit : '—') +
+        metric('连续无新证据', s?.repeatedResults == null ? '—' : s.repeatedResults + ' / ' + data.settings.stallLimit)
       put('time',clock(at))
       put('caption',caption(current))
       put('position',(legacy?'历史事件':following?'最新':'回放')+'  /  '+phase)
@@ -313,59 +342,64 @@ export async function debugPanel(view,api,selected) {
   on('prev',()=>seek(cursor-1))
   on('next',()=>seek(cursor+1))
   on('follow',()=>seek(frames.length-1,true))
-  on('jump',()=>seek(frames.findIndex((f,i)=>i>cursor && !f.legacy && points.has(f.phase))))
-  el('seek').oninput=el('frames').onchange=e=>seek(Number(e.target.value))
-  on('play',()=>{
-    if(play) { halt();player();return }
-    following=false
-    if(cursor>=frames.length-1) void show(0)
-    play=setInterval(()=>{
-      const next=cursor+1
-      if(next>=frames.length-1 || points.has(frames[next]?.phase)) halt()
+  on('jump', () => seek(frames.findIndex((f, i) => i > cursor && !f.legacy && breakpoints.has(f.phase))))
+  el('seek').oninput = el('frames').onchange = e => seek(Number(e.target.value))
+  on('play', () => {
+    if (play) { halt(); player(); return }
+    following = false
+    if (cursor >= frames.length - 1) void show(0)
+    play = setInterval(() => {
+      const next = cursor + 1
+      if (next >= frames.length - 1 || breakpoints.has(frames[next]?.phase)) halt()
       void show(next)
-    },1400)
+    }, 1400)
     player()
   })
   function keyboard(e) {
-    if(!current || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.target.closest('button,a,input,summary,select,textarea,[tabindex]')) return
-    const key=({ArrowLeft:'prev',ArrowRight:'next',' ':'play'})[e.key]
-    if(key) {e.preventDefault();el(key).click()}
+    if (!current || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.target.closest('button,a,input,summary,select,textarea,[tabindex]')) return
+    const key = ({ ArrowLeft: 'prev', ArrowRight: 'next', ' ': 'play' })[e.key]
+    if (key) { e.preventDefault(); el(key).click() }
   }
-  window.addEventListener('keydown',keyboard)
+  window.addEventListener('keydown', keyboard)
 
   async function send(action) {
-    if(busy||!data.run.active) return
-    if(action!=='breakpoints') seek(frames.length-1,true)
-    busy=true
+    if (busy || !data.run.active) return
+    if (action !== 'breakpoints') seek(frames.length - 1, true)
+    busy = true
     controls()
     drawPoints()
-    put('warn','')
-    const {run,control}=data
+    put('warn', '')
+    const { run, control } = data
     try {
-      await api(endpoint,{epoch:run.epoch,held:control.held,action,points:[...points]})
-    } catch(e) { if(alive()) error(e) }
-    finally { busy=false;if(alive()) void refresh() }
+      await api(endpoint, {
+        leaseVersion: run.leaseVersion,
+        pausedFrameSeq: control.pausedFrameSeq,
+        action,
+        breakpoints: [...breakpoints],
+      })
+    } catch (e) { if (alive()) error(e) }
+    finally { busy = false; if (alive()) void refresh() }
   }
-  for(const key of ['step','continue','pause']) on(key,()=>send(key))
+  for (const key of ['step', 'continue', 'pause']) on(key, () => send(key))
 
   async function refresh(input) {
-    const request=++serial
+    const request = ++serial
     clearTimeout(poll)
     try {
-      const after=frames.at(-1)?.legacy?0:frames.at(-1)?.seq??0
-      const page=input??await api(endpoint+'?after='+after)
-      if(!alive() || serial!==request) return
-      const changed=page.frames.length || !data || data.legacy!==page.legacy
-      data=page
-      if(page.legacy) {
-        frames=page.events.filter(e=>e.seq).map(e=>({...e,phase:e.kind,legacy:true}))
-      } else if(page.frames.length) {
-        if(frames[0]?.legacy) frames=[]
+      const after = frames.at(-1)?.legacy ? 0 : frames.at(-1)?.seq ?? 0
+      const page = input ?? await api(endpoint + '?after=' + after)
+      if (!alive() || serial !== request) return
+      const changed = page.frames.length || !data || data.legacy !== page.legacy
+      data = page
+      if (page.legacy) {
+        frames = page.events.filter(e => e.seq).map(e => ({ ...e, phase: e.kind, legacy: true }))
+      } else if (page.frames.length) {
+        if (frames[0]?.legacy) frames = []
         frames.push(...page.frames)
       }
-      if(!busy && page.run.active) {
-        points.clear()
-        for(const key of page.control.points) points.add(key)
+      if (!busy && page.run.active) {
+        breakpoints.clear()
+        for (const key of page.control.breakpoints) breakpoints.add(key)
       }
       controls()
       if(!frames.length) {put('warn','暂无调试记录。');return}

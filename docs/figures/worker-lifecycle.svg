@@ -39,10 +39,10 @@
   <text x="34" y="116" class="mono badge" fill="#58a6ff">PHASE 1 · PRE-DEBIT BUDGET, PERSIST PENDING CHECKPOINT &amp; RELEASE LEASE FOR HITL</text>
 
   <rect x="20" y="248" width="880" height="136" rx="12" fill="#0f2318" fill-opacity="0.52" stroke="#3fb950" stroke-opacity="0.28" stroke-width="1" />
-  <text x="34" y="266" class="mono badge" fill="#3fb950">PHASE 2 · APPROVAL WAKEUP, LOCK-FREE CLAIM (epoch 1 → 2) &amp; EXACT CHECKPOINT RESUME</text>
+  <text x="34" y="266" class="mono badge" fill="#3fb950">PHASE 2 · APPROVAL WAKEUP, LOCK-FREE CLAIM (lease v1 → v2) &amp; EXACT CHECKPOINT RESUME</text>
 
   <rect x="20" y="392" width="880" height="64" rx="12" fill="#2d1216" fill-opacity="0.55" stroke="#f85149" stroke-opacity="0.38" stroke-width="1" stroke-dasharray="5 3" />
-  <text x="34" y="409" class="mono badge" fill="#f85149">PHASE 3 · SPLIT-BRAIN PROTECTION (ZOMBIE WORKER A REVIVES WITH STALE epoch=1)</text>
+  <text x="34" y="409" class="mono badge" fill="#f85149">PHASE 3 · SPLIT-BRAIN PROTECTION (ZOMBIE WORKER A REVIVES WITH STALE lease v1)</text>
 
   <!-- 4 Lifelines: x = 128, 350, 572, 794 -->
   <line x1="128" y1="88" x2="128" y2="450" stroke="#30363d" stroke-width="1.4" stroke-dasharray="4 4" />
@@ -53,7 +53,7 @@
   <!-- Column Headers -->
   <rect x="44" y="50" width="168" height="38" rx="9" fill="#151b30" stroke="#79c0ff" stroke-opacity="0.6" stroke-width="1.3" />
   <text x="128" y="67" text-anchor="middle" class="font h2">Worker A</text>
-  <text x="128" y="81" text-anchor="middle" class="mono badge" fill="#79c0ff">epoch = 1</text>
+  <text x="128" y="81" text-anchor="middle" class="mono badge" fill="#79c0ff">lease_version = 1</text>
 
   <rect x="266" y="50" width="168" height="38" rx="9" fill="#1f1630" stroke="#bc8cff" stroke-opacity="0.65" stroke-width="1.3" />
   <text x="350" y="67" text-anchor="middle" class="font h2">S3 / OSS</text>
@@ -65,25 +65,25 @@
 
   <rect x="710" y="50" width="168" height="38" rx="9" fill="#0f2318" stroke="#3fb950" stroke-opacity="0.7" stroke-width="1.3" />
   <text x="794" y="67" text-anchor="middle" class="font h2">Worker B</text>
-  <text x="794" y="81" text-anchor="middle" class="mono badge" fill="#3fb950">epoch = 2</text>
+  <text x="794" y="81" text-anchor="middle" class="mono badge" fill="#3fb950">lease_version = 2</text>
 
   <!-- Phase 1 -->
   <rect x="122" y="124" width="12" height="106" rx="4" fill="#1f6feb" fill-opacity="0.35" stroke="#79c0ff" stroke-width="1.2" />
 
   <line x1="134" y1="138" x2="344" y2="138" stroke="#bc8cff" stroke-width="1.7" marker-end="url(#m-purple)" />
-  <text x="239" y="132" text-anchor="middle" class="font edge">1. PUT snapshot #1 (steps=4)</text>
+  <text x="239" y="132" text-anchor="middle" class="font edge">1. PUT checkpoint #1 (steps=4)</text>
 
   <line x1="350" y1="138" x2="566" y2="138" stroke="#58a6ff" stroke-width="1.7" marker-end="url(#m-blue)" />
-  <text x="458" y="132" text-anchor="middle" class="font edge">owned() swap ptr + debit dispatch</text>
+  <text x="458" y="132" text-anchor="middle" class="font edge">withLease() swap ptr + debit step</text>
 
   <rect x="150" y="152" width="286" height="23" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1" />
   <text x="293" y="167.5" text-anchor="middle" class="font edge">2. Out-of-Tx LLM Call → proposes mutating tool</text>
 
   <line x1="134" y1="192" x2="344" y2="192" stroke="#bc8cff" stroke-width="1.7" marker-end="url(#m-purple)" />
-  <text x="239" y="186" text-anchor="middle" class="font edge">3. PUT snapshot #2 (with pending)</text>
+  <text x="239" y="186" text-anchor="middle" class="font edge">3. PUT checkpoint #2 (pending)</text>
 
   <line x1="350" y1="192" x2="566" y2="192" stroke="#58a6ff" stroke-width="1.7" marker-end="url(#m-blue)" />
-  <text x="458" y="186" text-anchor="middle" class="font edge">swap snapshot → #2</text>
+  <text x="458" y="186" text-anchor="middle" class="font edge">swap checkpoint_path → #2</text>
 
   <line x1="134" y1="222" x2="566" y2="222" stroke="#f0b429" stroke-width="1.8" marker-end="url(#m-amber)" />
   <rect x="184" y="210" width="332" height="22" rx="11" fill="#0d1117" stroke="#f0b429" stroke-opacity="0.55" stroke-width="1" />
@@ -96,25 +96,25 @@
   <rect x="788" y="302" width="12" height="74" rx="4" fill="#238636" fill-opacity="0.4" stroke="#3fb950" stroke-width="1.2" />
 
   <line x1="788" y1="312" x2="578" y2="312" stroke="#3fb950" stroke-width="1.8" marker-end="url(#m-green)" />
-  <text x="683" y="306" text-anchor="middle" class="font edge" fill="#3fb950">6. SKIP LOCKED claim → epoch=2</text>
+  <text x="683" y="306" text-anchor="middle" class="font edge" fill="#3fb950">6. SKIP LOCKED claim → lease v2</text>
 
   <line x1="788" y1="338" x2="356" y2="338" stroke="#bc8cff" stroke-width="1.7" stroke-dasharray="5 3" marker-end="url(#m-purple)" />
   <rect x="424" y="326" width="296" height="22" rx="11" fill="#0d1117" stroke="#bc8cff" stroke-opacity="0.5" stroke-width="1" />
-  <text x="572" y="341" text-anchor="middle" class="font edge">7. GET snapshot #2 → match pending &amp; approval</text>
+  <text x="572" y="341" text-anchor="middle" class="font edge">7. GET checkpoint #2 → match pending &amp; approval</text>
 
   <line x1="788" y1="364" x2="356" y2="364" stroke="#bc8cff" stroke-width="1.7" marker-end="url(#m-purple)" />
-  <text x="682" y="358" text-anchor="middle" class="font edge">8. Run in fresh envd → PUT #3</text>
+  <text x="682" y="358" text-anchor="middle" class="font edge">8. Run in tool-process → PUT #3</text>
 
   <line x1="788" y1="378" x2="578" y2="378" stroke="#3fb950" stroke-width="1.8" marker-end="url(#m-green)" />
-  <text x="683" y="374" text-anchor="middle" class="mono badge" fill="#3fb950">owned(epoch=2) → Step 5</text>
+  <text x="683" y="374" text-anchor="middle" class="mono badge" fill="#3fb950">withLease(v2) → Step 5</text>
 
   <!-- Phase 3 -->
   <line x1="134" y1="426" x2="344" y2="426" stroke="#f85149" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#m-red)" />
-  <text x="239" y="421" text-anchor="middle" class="font sub">Stale PUT writes orphan key (no overwrite)</text>
+  <text x="239" y="421" text-anchor="middle" class="font sub">Stale PUT writes orphan path (no overwrite)</text>
 
   <line x1="134" y1="444" x2="560" y2="444" stroke="#f85149" stroke-width="1.8" marker-end="url(#m-red)" />
   <rect x="190" y="432" width="320" height="21" rx="10.5" fill="#0d1117" stroke="#f85149" stroke-opacity="0.6" stroke-width="1" />
-  <text x="350" y="446.5" text-anchor="middle" class="font edge" fill="#f85149">owned() check epoch=1 ≠ 2 → LostLease rejected</text>
+  <text x="350" y="446.5" text-anchor="middle" class="font edge" fill="#f85149">withLease() check v1 ≠ 2 → LeaseLostError</text>
 
   <g transform="translate(572, 444)">
     <circle r="8.5" fill="#f85149" />
